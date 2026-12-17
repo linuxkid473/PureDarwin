@@ -649,7 +649,25 @@ static unsigned int
 pl011_uart_transmit_ready(void)
 {
 	const uartfr_t uartfr = { .raw = pl011_registers->uartfr.raw };
+#if defined(BCM2837)
+	/*
+	 * Raspberry Pi 3: UART0 is shared with the Bluetooth module and firmware may leave it unclocked or
+	 * with a zero baud divisor, in which case the TX FIFO never drains and the console would spin
+	 * here forever. After a long run of full-FIFO polls report "ready" so the character is dropped
+	 * (the PL011 discards writes to a full FIFO) instead of hanging the machine.
+	 */
+	static unsigned int pl011_stuck_polls;
+	if (uartfr.txff != 1) {
+		pl011_stuck_polls = 0;
+		return 1;
+	}
+	if (++pl011_stuck_polls > (1u << 20)) {
+		return 1;
+	}
+	return 0;
+#else
 	return uartfr.txff != 1;
+#endif
 }
 
 static void
@@ -676,6 +694,19 @@ pl011_uart_receive_data(void)
 static void
 pl011_uart_init(void)
 {
+#if defined(BCM2837)
+	/*
+	 * Raspberry Pi 3: if nothing programmed a baud rate (both divisors zero) the transmitter never
+	 * runs. Use 115200 8N1 from the 48 MHz UART clock the firmware leaves by default:
+	 * 48e6 / (16 * 115200) = 26.0417 -> IBRD 26, FBRD round(0.0417 * 64) = 3. A divisor already
+	 * programmed by firmware is left alone. The UART must be disabled while the divisor changes.
+	 */
+	if (pl011_registers->uartibrd.raw == 0 && pl011_registers->uartfbrd.raw == 0) {
+		pl011_registers->uartcr.raw = 0;
+		pl011_registers->uartibrd.raw = 26;
+		pl011_registers->uartfbrd.raw = 3;
+	}
+#endif
 	// Before programming the control registers, we must first disable the UART.
 	// We can accomplish this by manually resetting the UARTCR register.
 	uartcr_t uartcr = { .raw = 0 };

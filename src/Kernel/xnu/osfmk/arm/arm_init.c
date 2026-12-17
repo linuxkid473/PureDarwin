@@ -367,7 +367,7 @@ arm_init(
 
 	arm_slide_rebase_and_sign_image();
 
-#if defined(SUN50I)
+#if defined(SUN50I) || defined(BCM2837)
 	// start.s left VBAR on its early fault handler at a physical address, reachable only
 	// through the identity map that is about to go
 	{

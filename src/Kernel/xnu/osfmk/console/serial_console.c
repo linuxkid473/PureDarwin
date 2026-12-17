@@ -530,7 +530,7 @@ console_write(char *str, int size)
 	int chunk_size = CPU_CONS_BUF_SIZE;
 	int i = 0;
 
-#if defined(SUN50I)
+#if defined(SUN50I) || defined(BCM2837)
 	// bring-up: no drain thread to rely on yet, write straight through
 	_cnputs(str, size, true);
 	return;

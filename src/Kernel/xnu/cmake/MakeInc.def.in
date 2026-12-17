@@ -73,7 +73,9 @@ MACHINE_FLAGS_ARM_T8004 = -DARM_BOARD_CONFIG_T8004
 # Open-source LLVM spells the same core apple-a10.
 MACHINE_FLAGS_ARM64_T8010 = -DARM64_BOARD_CONFIG_T8010 -mcpu=apple-a10 -DPUREDARWIN_NO_KERNEL_INTEGRITY -DPUREDARWIN_NO_APPLE_PMU -DPUREDARWIN_EARLY_FB_MARK -DPUREDARWIN_MASK_AIC_SOURCES
 MACHINE_FLAGS_ARM64_T8011 = -DARM64_BOARD_CONFIG_T8011 -mcpu=apple-a10
-MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+# Raspberry Pi 3B: Cortex-A53 r0p4, 4KB pages. LLVM's cortex-a53 enables crypto, the BCM2837's cores have none
+# (Arm erratum 835769 needs the compiler workaround on r0p4 and earlier)
+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -DCURRENT_MACHINE_CONFIG_LC=$(CURRENT_MACHINE_CONFIG_LC) -mcpu=cortex-a53+nocrypto -mfix-cortex-a53-835769
 # platform.h derives ARM64_SOC_NAME from CURRENT_MACHINE_CONFIG_LC for boards
 # with no Apple SoC; trap_telemetry.c only stringifies it.
 # Cortex-A76 baseline: no PAuth (Pi 5 under KVM), and a subset of what M1 runs

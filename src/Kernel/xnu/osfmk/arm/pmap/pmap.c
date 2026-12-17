@@ -1931,9 +1931,16 @@ pmap_map_bd_with_options(
 		panic("%s: end 0x%lx is not page aligned", __func__, end);
 	}
 
+#if defined(BCM2837)
+	/* the Raspberry Pi's DRAM starts at physical address 0, only an empty size means "not initialized" */
+	if (__improbable(!gDramSize)) {
+		panic("%s: gDramSize not initialized", __func__);
+	}
+#else
 	if (__improbable(!gDramBase || !gDramSize)) {
 		panic("%s: gDramBase/gDramSize not initialized", __func__);
 	}
+#endif
 
 	const bool first_page_is_dram = is_dram_addr(start);
 	for (vm_offset_t pa = start + PAGE_SIZE; pa < end; pa += PAGE_SIZE) {

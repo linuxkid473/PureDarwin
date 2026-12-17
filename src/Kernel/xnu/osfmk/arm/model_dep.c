@@ -948,7 +948,7 @@ SavePanicInfo(
 	 * and see your PC here, look down a few frames to see your
 	 * early-boot panic there.
 	 */
-#if defined(SUN50I)
+#if defined(SUN50I) || defined(BCM2837)
 	// these boards have no firmware panic region, the console has the panic, so go on to the reset
 	if (!panic_info || panic_info->eph_panic_log_offset == 0) {
 		return;

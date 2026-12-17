@@ -52,7 +52,12 @@ pe_identify_machine(boot_args * bootArgs)
 	bzero((void *)&gPEClockFrequencyInfo, sizeof(clock_frequency_info_t));
 
 	/* Start with default values. */
+#if defined(BCM2837)
+	/* Raspberry Pi 3: the system counter runs from the 19.2 MHz crystal (used only if CNTFRQ_EL0 and the device tree give nothing) */
+	gPEClockFrequencyInfo.timebase_frequency_hz = 19200000;
+#else
 	gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
+#endif
 #if !defined(APPLE_ARM64_ARCH_FAMILY) && defined(__arm64__)
 	/* the generic timer's rate as the firmware programmed it, when the device tree gives none */
 	uint64_t cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");

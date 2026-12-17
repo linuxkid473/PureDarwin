@@ -3962,6 +3962,24 @@ STARTUP(KMEM, STARTUP_RANK_LAST, pd_sun50i_gic_startup);
 
 #endif /* SUN50I */
 
+#if defined(BCM2837)
+// the BCM2836 ARM-local controller: per-core pending-source registers, and the routing of each core's
+// generic timers. The Pi 3 has no GIC, so the virtual timer xnu programs is taken from here, and the
+// peripherals' interrupts come through the VideoCore ARMCTRL controller (PDBcm2835IC) as local source "GPU".
+static vm_offset_t pd_bcm2837_local;
+
+static void
+pd_bcm2837_local_startup(void)
+{
+	pd_bcm2837_local = ml_io_map(BCM2837_LOCAL_BASE_PHYS, BCM2837_LOCAL_SIZE);
+	// boot cpu: the virtual timer raises an IRQ, no FIQ and no mailbox routing yet
+	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_TIMER_IRQCNTL) = BCM2837_TIMER_IRQ_CNTV;
+	printf("PD-QA7: local controller 0x%llx, virtual timer routed to IRQ on cpu 0\n",
+	    (unsigned long long)BCM2837_LOCAL_BASE_PHYS);
+}
+STARTUP(KMEM, STARTUP_RANK_LAST, pd_bcm2837_local_startup);
+#endif /* BCM2837 */
+
 #if HAS_GICV3_FIQ
 #include <pexpert/device_tree.h>
 static vm_offset_t pd_gicv2_cpuif;
@@ -4091,6 +4109,20 @@ sleh_irq(arm_saved_state_t *state)
 		panic("watchdog bark: no timer interrupt or idle loop on any cpu for %u s", PD_WDT_BARK_SECS);
 	}
 #endif /* SUN50I */
+#if defined(BCM2837)
+	if (pd_bcm2837_local != 0) {
+		uint32_t src = *(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_IRQ_SOURCE + 4 * cdp->cpu_number);
+		if (src & BCM2837_SRC_CNTVIRQ) {
+			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+			cdp->cpu_decrementer = -1;
+			ml_interrupt_masked_debug_start(rtclock_intr, DBG_INTR_TYPE_TIMER);
+			rtclock_intr(TRUE);
+			ml_interrupt_masked_debug_end();
+			sleh_interrupt_handler_epilogue();
+			return;
+		}
+	}
+#endif /* BCM2837 */
 
 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 

@@ -748,8 +748,8 @@ let
           inherit kernel;
           kexts = kextsArm64Build;
           kcTools = kc-tools.packages.${system}.default;
-        } // lib.optionalAttrs (b.kc != "kc-arm64-bcm2837") { inherit kernelSource; }
-          // lib.optionalAttrs (b ? kcBase) { inherit (b) kcBase; } // extra);
+          inherit kernelSource;
+        } // lib.optionalAttrs (b ? kcBase) { inherit (b) kcBase; } // extra);
       kcArm64DebugBuild = boardKc "virt" kernelArm64VirtDebugBuild { };
       kcArm64ReleaseBuild = boardKc "virt" kernelArm64VirtBuild { };
       # the A733 kernel: VIRT with an E and a P cluster for the AMP (Edge) scheduler
@@ -1100,6 +1100,13 @@ let
           ++ lib.optional (panfrostprobeArm64Build != null) panfrostprobeArm64Build
           ++ lib.optional (sun50iGlRootArm64Bundle != null) sun50iGlRootArm64Bundle
           ++ lib.optional (sun50iDhcpArm64Bundle != null) sun50iDhcpArm64Bundle;
+      };
+      # Raspberry Pi 3B: the T8010 pruned ext4 root with the BCM2837 collection, booted as a ramdisk (rd=md0) behind
+      # xnu-loader's arm64 Linux Image (QEMU -kernel / GPU firmware kernel8.img). One cpu until the local-controller
+      # mailbox IPI is in; the framebuffer comes from the GPU mailbox, the PL011 is the debug console
+      ramdiskArm64Bcm2837Build = ramdiskArm64T8010Build.override {
+        kc = kcArm64Bcm2837ReleaseBuild;
+        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 rd=md0 hid-legacy-shim=1 cpus=1 gopconsole=1";
       };
       # the sun50i collection carries the tegra210 drivers too, plus adb over the jetson tx1's usb port
       ramdiskArm64Tegra210Build = ramdiskArm64T8010Build.override {
@@ -2663,6 +2670,7 @@ EOF
       ramdisk-arm64-t8010 = ramdiskArm64T8010Build;
       ramdisk-arm64-s8000 = ramdiskArm64S8000Build;
       ramdisk-arm64-sun50i = ramdiskArm64Sun50iBuild;
+      ramdisk-arm64-bcm2837 = ramdiskArm64Bcm2837Build;
       ramdisk-arm64-tegra210 = ramdiskArm64Tegra210Build;
       ramdisk-arm64-tegra210-sd = ramdiskArm64Tegra210SdBuild;
       ramdisk-arm64-tegra210-sd-desktop = ramdiskArm64Tegra210SdDesktopBuild;
