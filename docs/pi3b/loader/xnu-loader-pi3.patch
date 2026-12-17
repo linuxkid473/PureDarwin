@@ -1,0 +1,268 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4776909..f2de44a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -134,13 +134,16 @@ endif()
+ # at build time and surfaced to the sources as XNU_LOADER_PLATFORM_<NAME>.
+ # Ignored for x86_64, which has no equivalent variation.
+ set(XNU_LOADER_PLATFORM "bcm2837" CACHE STRING
+-    "aarch64 target platform: bcm2837, generic, qemuvirt, sun50i, sg2002, sc8280xp or yoga-slim7x")
+-set_property(CACHE XNU_LOADER_PLATFORM PROPERTY STRINGS bcm2837 generic qemuvirt sun50i sg2002 sc8280xp yoga-slim7x)
++    "aarch64 target platform: bcm2837, pi3, generic, qemuvirt, sun50i, sg2002, sc8280xp or yoga-slim7x")
++set_property(CACHE XNU_LOADER_PLATFORM PROPERTY STRINGS bcm2837 pi3 generic qemuvirt sun50i sg2002 sc8280xp yoga-slim7x)
+ 
+ set(XNU_LOADER_PLATFORM_DEFINES "")
+ if(ARCH STREQUAL "aarch64")
+   if(XNU_LOADER_PLATFORM STREQUAL "bcm2837")
+     set(XNU_LOADER_PLATFORM_DEFINES XNU_LOADER_PLATFORM_BCM2837)
++  elseif(XNU_LOADER_PLATFORM STREQUAL "pi3")
++    # Raspberry Pi 3B: BCM2837, Cortex-A53 (4K pages), no GIC, described by the firmware's device tree
++    set(XNU_LOADER_PLATFORM_DEFINES XNU_LOADER_PLATFORM_PI3 XNU_LOADER_KERNEL_4K)
+   elseif(XNU_LOADER_PLATFORM STREQUAL "generic")
+     set(XNU_LOADER_PLATFORM_DEFINES XNU_LOADER_PLATFORM_GENERIC)
+   elseif(XNU_LOADER_PLATFORM STREQUAL "qemuvirt")
+@@ -155,7 +158,7 @@ if(ARCH STREQUAL "aarch64")
+     set(XNU_LOADER_PLATFORM_DEFINES XNU_LOADER_PLATFORM_SC8280XP)
+   else()
+     message(FATAL_ERROR
+-      "XNU_LOADER_PLATFORM must be bcm2837, generic, qemuvirt, sun50i, sg2002, sc8280xp or yoga-slim7x, "
++      "XNU_LOADER_PLATFORM must be bcm2837, pi3, generic, qemuvirt, sun50i, sg2002, sc8280xp or yoga-slim7x, "
+       "got '${XNU_LOADER_PLATFORM}'")
+   endif()
+   message(STATUS "aarch64 platform: ${XNU_LOADER_PLATFORM}")
+diff --git a/default.nix b/default.nix
+index 4d5d0a8..8db14ce 100644
+--- a/default.nix
++++ b/default.nix
+@@ -12,7 +12,7 @@
+ }:
+ 
+ assert arch == "x86_64" || arch == "aarch64";
+-assert platform == "bcm2837" || platform == "generic" || platform == "qemuvirt" || platform == "sun50i" || platform == "sg2002" || platform == "sc8280xp" || platform == "yoga-slim7x";
++assert platform == "bcm2837" || platform == "pi3" || platform == "generic" || platform == "qemuvirt" || platform == "sun50i" || platform == "sg2002" || platform == "sc8280xp" || platform == "yoga-slim7x";
+ assert loaderArch == "x86_64" || loaderArch == "aarch64" || loaderArch == "ia32";
+ # ia32 firmware is only ever paired with an x86_64 kernel.
+ assert loaderArch != "ia32" || arch == "x86_64";
+diff --git a/flake.nix b/flake.nix
+index 5519c45..4400f3e 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -33,6 +33,11 @@
+         platform = "qemuvirt";
+       };
+       # Allwinner H616/H618 - Orange Pi Zero 3.
++      # Raspberry Pi 3B (BCM2837), firmware device tree, 4K pages
++      arm64-pi3 = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./. {
++        arch = "aarch64";
++        platform = "pi3";
++      };
+       arm64-sun50i = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./. {
+         arch = "aarch64";
+         platform = "sun50i";
+@@ -109,6 +114,13 @@
+       legacy-boot = x86.callPackage ./legacy { };
+       # The loader as an arm64 Linux Image (U-Boot booti, QEMU -kernel).
+       kernel-arm64 = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./kernel/arm64.nix { };
++      # Raspberry Pi 3B (BCM2837): firmware device tree, 4K-page kernel, framebuffer from the GPU mailbox
++      kernel-arm64-pi3 = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./kernel/arm64.nix {
++        platform = "pi3";
++        kernel4k = true;
++        # the GPU firmware loads kernel8.img at 0x80000 and QEMU's raspi machines expect the same
++        textOffset = "0x80000";
++      };
+       kernel-arm64-sun50i = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./kernel/arm64.nix {
+         platform = "sun50i";
+       };
+diff --git a/include/platform.h b/include/platform.h
+index b0f2750..5f436e6 100644
+--- a/include/platform.h
++++ b/include/platform.h
+@@ -13,7 +13,7 @@
+ 
+ // BCM2837 is described by its own code (mailbox, no usable DTB), every other board by the firmware DTB
+ // qemuvirt, sun50i and sg2002 only pick the no-DTB defaults and keep their old arm-io window
+-#if defined(XNU_LOADER_PLATFORM_QEMUVIRT) || defined(XNU_LOADER_PLATFORM_SUN50I) || \
++#if defined(XNU_LOADER_PLATFORM_QEMUVIRT) || defined(XNU_LOADER_PLATFORM_SUN50I) || defined(XNU_LOADER_PLATFORM_PI3) || \
+     defined(XNU_LOADER_PLATFORM_SG2002) || defined(XNU_LOADER_PLATFORM_SC8280XP) || defined(XNU_LOADER_PLATFORM_YOGA_SLIM7X)
+ #undef XNU_LOADER_PLATFORM_GENERIC
+ #define XNU_LOADER_PLATFORM_GENERIC 1
+diff --git a/kernel/arm64.c b/kernel/arm64.c
+index 197ef52..74a6f35 100644
+--- a/kernel/arm64.c
++++ b/kernel/arm64.c
+@@ -498,6 +498,95 @@ static void arm64_enable_mmu(void) {
+       : "x9", "memory");
+ }
+ 
++
++#if defined(XNU_LOADER_PLATFORM_PI3)
++// The Raspberry Pi's GPU owns the display: with no simple-framebuffer node in the tree (the stock Pi device
++// trees have none, and QEMU's raspi machines pass none), ask it for one over the property mailbox.
++// Interface: Raspberry Pi firmware wiki "Mailbox property interface" (channel 8, tags 0x40003 get the
++// display size, 0x48003/4/5/6 set size, virtual size, depth and pixel order, 0x40001 allocates the buffer,
++// 0x40008 reads the pitch) and the BCM2835 ARM Peripherals datasheet for the mailbox registers.
++#define PI3_MBOX_BASE      0x3F00B880ULL
++#define PI3_MBOX_READ      (*(volatile UINT32 *)(PI3_MBOX_BASE + 0x00))
++#define PI3_MBOX_STATUS    (*(volatile UINT32 *)(PI3_MBOX_BASE + 0x18))
++#define PI3_MBOX_WRITE     (*(volatile UINT32 *)(PI3_MBOX_BASE + 0x20))
++#define PI3_MBOX_FULL      0x80000000U
++#define PI3_MBOX_EMPTY     0x40000000U
++#define PI3_MBOX_CH_PROP   8
++#define PI3_BUS_UNCACHED   0xC0000000U   // the GPU's uncached alias of ARM RAM; returned addresses carry it too
++
++static volatile UINT32 pi3_msg[36] __attribute__((aligned(16)));
++
++static void pi3_cache_flush(volatile VOID *p, UINTN len) {
++  for (UINTN a = (UINTN)p & ~63ULL; a < (UINTN)p + len; a += 64)
++    __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
++  __asm__ volatile("dsb sy" ::: "memory");
++}
++
++static BOOLEAN pi3_mbox_call(void) {
++  UINT32 msg = (UINT32)((UINTN)pi3_msg) | PI3_BUS_UNCACHED | PI3_MBOX_CH_PROP;
++  pi3_cache_flush(pi3_msg, sizeof(pi3_msg));
++  for (UINT32 spin = 0; (PI3_MBOX_STATUS & PI3_MBOX_FULL) && spin < 10000000; ++spin) {}
++  PI3_MBOX_WRITE = msg;
++  for (UINT32 spin = 0; spin < 50000000; ++spin) {
++    if (PI3_MBOX_STATUS & PI3_MBOX_EMPTY)
++      continue;
++    if (PI3_MBOX_READ == msg) {
++      pi3_cache_flush(pi3_msg, sizeof(pi3_msg));
++      return pi3_msg[1] == 0x80000000U;   // request processed successfully
++    }
++  }
++  return FALSE;
++}
++
++static void pi3_mailbox_framebuffer(EfiEmuFramebuffer *fb) {
++  // 1: how big is the screen the GPU drives right now?
++  UINT32 i = 0;
++  pi3_msg[i++] = 0; pi3_msg[i++] = 0;
++  pi3_msg[i++] = 0x00040003; pi3_msg[i++] = 8; pi3_msg[i++] = 0; pi3_msg[i++] = 0; pi3_msg[i++] = 0;
++  pi3_msg[i++] = 0;
++  pi3_msg[0] = i * 4;
++  if (!pi3_mbox_call())
++    return;
++  UINT32 w = pi3_msg[5], h = pi3_msg[6];
++  if (w < 320 || h < 200 || w > 1920 || h > 1200) { w = 640; h = 480; }
++  // the GPU's no-display / emulator default is 640x480: ask for 1080p first, keep the reported size if it refuses
++  UINT32 reqw = w, reqh = h;
++  if (w == 640 && h == 480) { reqw = 1920; reqh = 1080; }
++  for (int attempt = 0; attempt < 2; ++attempt) {
++  if (attempt == 1) { if (reqw == w) return; reqw = w; reqh = h; }
++
++  // 2: that size, 32 bits per pixel, BGR byte order (blue in the low byte, as the loader's GOP says)
++  i = 0;
++  pi3_msg[i++] = 0; pi3_msg[i++] = 0;
++  pi3_msg[i++] = 0x00048003; pi3_msg[i++] = 8; pi3_msg[i++] = 8; pi3_msg[i++] = reqw; pi3_msg[i++] = reqh;
++  pi3_msg[i++] = 0x00048004; pi3_msg[i++] = 8; pi3_msg[i++] = 8; pi3_msg[i++] = reqw; pi3_msg[i++] = reqh;
++  pi3_msg[i++] = 0x00048005; pi3_msg[i++] = 4; pi3_msg[i++] = 4; pi3_msg[i++] = 32;
++  pi3_msg[i++] = 0x00048006; pi3_msg[i++] = 4; pi3_msg[i++] = 4; pi3_msg[i++] = 0;
++  UINT32 alloc = i;
++  pi3_msg[i++] = 0x00040001; pi3_msg[i++] = 8; pi3_msg[i++] = 8; pi3_msg[i++] = 16; pi3_msg[i++] = 0;
++  UINT32 pitch = i;
++  pi3_msg[i++] = 0x00040008; pi3_msg[i++] = 4; pi3_msg[i++] = 0; pi3_msg[i++] = 0;
++  pi3_msg[i++] = 0;
++  pi3_msg[0] = i * 4;
++  if (!pi3_mbox_call())
++    continue;
++  UINT64 base = pi3_msg[alloc + 3] & 0x3FFFFFFFU;   // bus address -> ARM physical
++  UINT32 stride = pi3_msg[pitch + 3];
++  if (base == 0 || stride < reqw * 4)
++    continue;
++  fb->base = base;
++  fb->width = reqw;
++  fb->height = reqh;
++  fb->pixels_per_scanline = stride / 4;
++  fb->bits_per_pixel = 32;
++  fb->red_position = 16;
++  fb->blue_position = 0;
++  fb->valid = 1;
++  return;
++  }
++}
++#endif /* XNU_LOADER_PLATFORM_PI3 */
++
+ void kernel_arm64_main(UINT64 fdt) {
+ #if defined(XNU_LOADER_HANG_WDT)
+   hang_wdt_arm();
+@@ -517,6 +606,10 @@ void kernel_arm64_main(UINT64 fdt) {
+       __asm__ volatile(XNU_LOADER_WAIT);
+   }
+   parse_fdt(fdt);
++#if defined(XNU_LOADER_PLATFORM_PI3)
++  if (!boot_info.framebuffer.valid)
++    pi3_mailbox_framebuffer(&boot_info.framebuffer);
++#endif
+   stage_bar(1, 0xffffffff);
+   serial_puts8((CONST CHAR8 *)"xnu-loader kernel: device tree parsed, enabling the MMU\n");
+   MARK('F');
+diff --git a/kernel/arm64.nix b/kernel/arm64.nix
+index 560dc17..2012d1f 100644
+--- a/kernel/arm64.nix
++++ b/kernel/arm64.nix
+@@ -32,7 +32,7 @@
+ , hangWdtRcmSip ? false
+ }:
+ 
+-assert platform == "bcm2837" || platform == "generic" || platform == "qemuvirt" || platform == "sun50i" || platform == "sg2002";
++assert platform == "bcm2837" || platform == "pi3" || platform == "generic" || platform == "qemuvirt" || platform == "sun50i" || platform == "sg2002";
+ 
+ # xnu-loader as an arm64 Linux Image: U-Boot `booti`, QEMU `-kernel`, or any
+ # loader that speaks Documentation/arch/arm64/booting.rst. Modules (the kernel
+diff --git a/src/devtree.c b/src/devtree.c
+index e591b58..2a76a4b 100644
+--- a/src/devtree.c
++++ b/src/devtree.c
+@@ -1757,7 +1757,9 @@ EFI_STATUS dt_build(
+     CONST CHAR8 *io_type = "fdt-io";
+     if (g_board.is_qemu_virt)
+       io_type = "qemuvirt-io";
+-#if defined(XNU_LOADER_PLATFORM_SUN50I)
++#if defined(XNU_LOADER_PLATFORM_PI3)
++    io_type = "bcm2837-io";
++#elif defined(XNU_LOADER_PLATFORM_SUN50I)
+     io_type = "sun50i-io";
+ #elif defined(XNU_LOADER_PLATFORM_SG2002)
+     io_type = "sg2002-io";
+diff --git a/src/fdt_board.c b/src/fdt_board.c
+index addea18..ce644fd 100644
+--- a/src/fdt_board.c
++++ b/src/fdt_board.c
+@@ -121,6 +121,17 @@ VOID fdt_board_defaults(VOID) {
+   g_board.gicd_size = 0x1000;
+   g_board.gic2_base = 0x03022000ULL;
+   g_board.gic2_size = 0x2000;
++#elif defined(XNU_LOADER_PLATFORM_PI3)
++  // Raspberry Pi 3B (BCM2837): peripherals at ARM physical 0x3F000000, the PL011 (UART0) at +0x201000,
++  // RAM from 0, and no GIC: interrupts come from the BCM2836 local controller and the VideoCore one
++  g_board.ram_base = 0ULL;
++  g_board.soc_base = 0x3F000000ULL;
++  g_board.soc_size = 0x01000000ULL;
++  g_board.uart_kind = FDT_UART_PL011;
++  g_board.uart_base = 0x3F201000ULL;
++  g_board.uart_size = 0x1000;
++  g_board.uart_width = 4;
++  g_board.psci_method = 2;
+ #elif defined(XNU_LOADER_PLATFORM_SG2002)
+   // sophgo sg2002 (licheerv nano) on its cortex-a53
+   g_board.ram_base = 0x80000000ULL;
+@@ -582,6 +593,18 @@ BOOLEAN fdt_board_parse(CONST VOID *blob) {
+       g_board.soc_size = (hi - g_board.soc_base + 0xFFFFFFULL) & ~0xFFFFFFULL;
+     }
+   }
++#if defined(XNU_LOADER_PLATFORM_PI3)
++  // Raspberry Pi 3: the console is the PL011 (UART0) whatever stdout-path says. The stock tree names the mini
++  // UART, which needs the AUX block enabled and GPIO14/15 muxed, and there is no GIC to describe.
++  g_board.uart_kind = FDT_UART_PL011;
++  g_board.uart_base = 0x3F201000ULL;
++  g_board.uart_size = 0x1000;
++  g_board.uart_shift = 0;
++  g_board.uart_width = 4;
++  g_board.uart_dw = FALSE;
++  g_board.uart_clock = 0;
++  g_board.gic_version = 0;
++#endif
+   return TRUE;
+ }
+ 

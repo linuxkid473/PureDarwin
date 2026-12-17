@@ -1,0 +1,22 @@
+# Raspberry Pi 3B quirk audit (status as of 2026-12-17)
+
+Legend: VERIFIED-EMU = seen working in patched QEMU raspi3b only. DOC = checked against public documentation, nothing run on a Pi.
+UNVERIFIED = needs real hardware. No row below is "done" in the handoff sense (seen working on a real Pi 3B).
+
+| # | Quirk | Evidence / action | Status |
+|---|-------|-------------------|--------|
+| 1 | Peripherals at ARM phys 0x3F000000 (bus 0x7E000000), USB 0x3F980000, mailbox 0x3F00B880, local ctl 0x40000000 | BCM2835 + BCM2836 datasheets (refs/docs), stock bcm2710-rpi-3-b DT `ranges`. Driver hardcodes USB/mailbox addresses (fine for Pi 3B/3B+, not for other boards) | DOC |
+| 2 | DMA masters need bus addresses; 0xC0000000 alias = uncached | Datasheet. PDDwcOtg uses an uncached physically-contiguous buffer and `(phys & 0x3FFFFFFF) \| 0xC0000000`; framebuffer address from mailbox is masked `& 0x3FFFFFFF` in the loader | VERIFIED-EMU (QEMU needed a patch to return bus alias) |
+| 3 | USB controller needs powering through the firmware mailbox (property tag 0x28001, device 3) | raspberrypi/firmware mailbox wiki (refs/docs). Driver does it, QEMU answers state=1 | VERIFIED-EMU |
+| 4 | Core is Synopsys DWC OTG with internal DMA, 8 host channels, dynamic FIFO RAM, GAHBCFG[4:1] repurposed (AXI burst/wait-for-writes) | BCM2835 datasheet. Driver sets DMAEN + bit 4, FIFOs programmed. QEMU reports 8 channels | VERIFIED-EMU (register sequence); real FIFO/AXI behaviour UNVERIFIED |
+| 5 | Keyboard is behind the on-board LAN9514 high-speed hub, so a FS/LS keyboard needs split transactions | Stock DT (usb1@1 hub child). Split code written from USB 2.0 sec 8.4.2 and FreeBSD (BSD-2-Clause) behaviour; QEMU dwc2 has no splits | UNVERIFIED - biggest risk for keyboard on real Pi |
+| 6 | PHY configuration after core reset | Core reset state kept (FreeBSD sets PHY explicitly per config, no Pi default found). Driver now logs GUSBCFG so a first run on a real Pi shows it on screen | UNVERIFIED |
+| 7 | UART0 (PL011) belongs to Bluetooth by default; GPIO14/15 carry the mini UART, which is off unless enabled | Raspberry Pi docs PR / Gentoo wiki. User has no UART anyway; console is the framebuffer | DOC |
+| 8 | PL011 may be left disabled with a zero baud divisor, so the TX FIFO never drains and xnu's unbounded `while(!transmit_ready)` would hang the boot | FIXED in pexpert/arm/pe_serial.c (BCM2837 only): program 115200 from a 48 MHz clock if both divisors are 0, and drop characters after ~1M full-FIFO polls. Boot in QEMU unaffected | FIX BUILT, boots in QEMU; hang itself UNVERIFIED on Pi |
+| 9 | Arch timer: crystal 19.2 MHz; CNTFRQ_EL0 set by firmware stub | Leiradella Pi stubs write-up + MediaTek ATF rpi3 BL1 commit say 19.2 MHz; one seL4 thread says 54 MHz (unresolved, likely Pi 4). xnu uses CNTFRQ_EL0 first (QEMU gives 62.5 MHz, so that path is live); fallback changed 24 MHz -> 19.2 MHz for BCM2837 | DOC (fallback only) |
+| 10 | BCM2837 Cortex-A53 has no crypto extensions | Reports of Pi 3 /proc/cpuinfo flags (fp asimd evtstrm crc32 cpuid); a 2016 Debian thread disputes whether the instructions trap. Static scan of the built kernel collection for AESE/AESD/AESMC/AESIMC/PMULL: none; 4 SHA-pattern hits are data. xnu reports FEAT_AES/SHA = 0. Userland (ramdisk) NOT scanned | VERIFIED-EMU (kernel only) |
+| 11 | Cortex-A53 errata 835769 / 843419 | Kernel built with -mfix-cortex-a53-835769 (Arm erratum notice, cat. A). 843419 is a linker fix; kc/ld64 does not apply it | 835769 DOC; 843419 NOT handled |
+| 12 | Pi 3B SD card is on SDHOST (GPIO48-53), WiFi on the Arasan EMMC | Linux bcm2837-rpi-3-b.dts comments (sdhost for SD, sdhci for SDIO WiFi). The 20.5 PDBcm2835SD is an EMMC driver and is not ported; this image boots from an initrd ramdisk only | DOC; real SD boot NOT done |
+| 13 | Secondary cores are parked by firmware (spin-table/PSCI) | Image runs `cpus=1`. SMP not attempted | NOT done |
+| 14 | Interrupt routing: GPU/USB IRQ 9 on armctrl (0x7E00B200), timers on QA7 local controller | PD-QA7 timer route works in QEMU (CNTV). USB driver polls, no IRQ needed. PDBcm2835IC log still prints a wrong base constant | VERIFIED-EMU (timer) |
+| 15 | Boot path on real hardware: firmware -> UEFI (pftf) -> BOOTAA64.EFI loader | Only the QEMU `-kernel` loader Image was run. EFI loader variant builds (artifacts/loader-pi3), image-arm64-bcm2837 in main still points at the qemuvirt loader | NOT wired/tested |

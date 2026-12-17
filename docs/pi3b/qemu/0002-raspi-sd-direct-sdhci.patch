@@ -1,0 +1,21 @@
+--- /Volumes/Untitled/PD-pi3-port/tools/raspi.c.orig	2026-12-17 19:55:36
++++ hw/arm/raspi.c	2026-12-17 19:55:45
+@@ -279,6 +279,18 @@
+     di = drive_get(IF_SD, 0, 0);
+     blk = di ? blk_by_legacy_dinfo(di) : NULL;
+     bus = qdev_get_child_bus(DEVICE(soc), "sd-bus");
++    /*
++     * PD local patch: the card normally sits behind the GPIO-controlled mux, so TF-A's SDHOST probe
++     * reaches it and stalls in QEMU's incomplete SDHOST model. Optionally plug it straight into the
++     * Arasan-style SDHCI instead.
++     */
++    if (g_getenv("PD_QEMU_SD_DIRECT_SDHCI")) {
++        Object *periph = object_resolve_path_component(OBJECT(soc), "peripherals");
++        Object *sdhci = periph ? object_resolve_path_component(periph, "sdhci") : NULL;
++        if (sdhci) {
++            bus = qdev_get_child_bus(DEVICE(sdhci), "sd-bus");
++        }
++    }
+     if (bus == NULL) {
+         error_report("No SD bus found in SOC object");
+         exit(1);

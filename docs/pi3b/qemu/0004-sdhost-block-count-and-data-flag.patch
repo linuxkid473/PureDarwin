@@ -1,0 +1,46 @@
+--- /Volumes/Untitled/PD-pi3-port/tools/bcm2835_sdhost.c.orig	2026-12-17 20:01:10
++++ hw/sd/bcm2835_sdhost.c	2026-12-17 20:08:02
+@@ -109,6 +109,8 @@
+     qemu_set_irq(s->irq, !!irq);
+ }
+ 
++static void bcm2835_sdhost_fifo_run(BCM2835SDHostState *s);
++
+ static void bcm2835_sdhost_send_command(BCM2835SDHostState *s)
+ {
+     SDRequest request;
+@@ -142,6 +144,10 @@
+     if ((s->cmd & SDCMD_BUSYWAIT) && (s->config & SDHCFG_BUSY_IRPT_EN)) {
+         s->status |= SDHSTS_BUSY_IRPT;
+     }
++    if (s->cmd & (SDCMD_READ_CMD | SDCMD_WRITE_CMD)) {
++        /* PD local patch: the data phase starts right after the command */
++        bcm2835_sdhost_fifo_run(s);
++    }
+     return;
+ 
+ error:
+@@ -225,6 +231,10 @@
+                 sdbus_write_byte(&s->sdbus, value & 0xff);
+                 value >>= 8;
+             }
++        }
++        if (s->hbct) {
++            /* PD local patch: blocks remaining, as the hardware counts them down */
++            s->hblc = (s->datacnt + s->hbct - 1) / s->hbct;
+         }
+         if (s->datacnt == 0) {
+             s->edm &= ~SDEDM_FSM_MASK;
+@@ -264,6 +274,12 @@
+         break;
+     case SDHSTS:
+         res = s->status;
++        /* PD local patch: the data flag is level-sensitive on the hardware */
++        if (s->cmd & SDCMD_READ_CMD) {
++            res = s->fifo_len ? (res | SDHSTS_DATA_FLAG) : (res & ~SDHSTS_DATA_FLAG);
++        } else if (s->cmd & SDCMD_WRITE_CMD) {
++            res = (s->fifo_len < BCM2835_SDHOST_FIFO_LEN) ? (res | SDHSTS_DATA_FLAG) : (res & ~SDHSTS_DATA_FLAG);
++        }
+         break;
+     case SDRSP0:
+         res = s->rsp[0];

@@ -1,0 +1,24 @@
+--- /Volumes/Untitled/PD-pi3-port/tools/bcm2835_gpio.c.orig	2026-12-17 19:57:51
++++ hw/gpio/bcm2835_gpio.c	2026-12-17 19:57:51
+@@ -86,7 +86,9 @@
+             && (s->fsel[53] == 0) /* SD_DATA3_R */
+             ) {
+         /* SDHCI controller selected */
+-        sdbus_reparent_card(s->sdbus_sdhost, s->sdbus_sdhci);
++        if (!g_getenv("PD_QEMU_SD_DIRECT_SDHCI")) { /* PD local patch: keep the card on SDHCI */
++            sdbus_reparent_card(s->sdbus_sdhost, s->sdbus_sdhci);
++        }
+         s->sd_fsel = 0;
+     } else if (s->sd_fsel != 4
+             && (s->fsel[48] == 4) /* SD_CLK_R */
+@@ -97,7 +99,9 @@
+             && (s->fsel[53] == 4) /* SD_DATA3_R */
+             ) {
+         /* SDHost controller selected */
+-        sdbus_reparent_card(s->sdbus_sdhci, s->sdbus_sdhost);
++        if (!g_getenv("PD_QEMU_SD_DIRECT_SDHCI")) { /* PD local patch: keep the card on SDHCI */
++            sdbus_reparent_card(s->sdbus_sdhci, s->sdbus_sdhost);
++        }
+         s->sd_fsel = 4;
+     }
+ }

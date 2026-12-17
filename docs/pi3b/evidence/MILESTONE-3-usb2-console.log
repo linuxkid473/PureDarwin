@@ -1,0 +1,217 @@
+kernel staging: 0xb600000 - 0xd5a1e92 (8388 pages, low-RAM, virt_base rem 0x0)
+arm64 trustcache page=0xb5ff000 (below kernel)
+arm64 bootinfo base=0xd5a2000 (after kernel image)
+boot-info guard: reserved 0xd5a2000 - 0xd6c2000
+loaded  __TEXT           vm=0xfffffff007004000 phys=0xc604000 pages=484
+loaded  __DATA_CONST     vm=0xfffffff007104000 phys=0xc704000 pages=228
+loaded  __LASTDATA_CONST vm=0xfffffff0071e4000 phys=0xc7e4000 pages=4
+loaded  __TEXT_EXEC      vm=0xfffffff0071e8000 phys=0xc7e8000 pages=1772
+loaded  __KLD            vm=0xfffffff0078d4000 phys=0xced4000 pages=4
+loaded  __DATA           vm=0xfffffff0078d8000 phys=0xced8000 pages=212
+loaded  __BOOTDATA       vm=0xfffffff0079ac000 phys=0xcfac000 pages=136
+loaded  __KLDDATA        vm=0xfffffff007a34000 phys=0xd034000 pages=4
+loaded  __PRELINK_INFO   vm=0xfffffff0064a0000 phys=0xbaa0000 pages=15
+loaded  __PRELINK_TEXT   vm=0xfffffff006004000 phys=0xb604000 pages=1180
+loaded  __LINKEDIT       vm=0xfffffff007a38000 phys=0xd038000 pages=1386
+loaded  __TEXT           vm=0xfffffff006000000 phys=0xb600000 pages=4
+loaded image phys_base=0xb600000 vm_low=0xfffffff006000000 span=0x1fa1e92 segments=12
+entry vm=0xfffffff00736c488 -> host=0xc96c488
+ramdisk.img.gz: 38018946 bytes, 167772160 inflated
+loaded ramdisk.img RAMDisk phys=0xd800000 size=0xa000000
+boot-info guard: released for boot_build_args
+EFI config table: 1 entries copied to 0xd5a3400
+EFI_SYSTEM_TABLE CRC32 recomputed: 0xc5b19b92
+EFI tables copied to 0xd5a3000 (st) / 0xd5a3200 (rt)
+DT: DRAM extent base=0x0 size=0x3c000000
+DT: empty static TrustCache at 0xb5ff000
+DT: RAMDisk at 0xd800000 size=0xa000000
+TSC: initial=0x8c554b0 estimated frequency=62590600 Hz
+DT: config-table loop (1 entries)
+DT: config-table done
+DT: published 4 cpu node(s)
+DT: board uart 0x3f201000 gic0 0x0/0x0 timer INTID 0 arm-io 0x3f000000+0x1000000 (from fdt)
+DT: imported 118 fdt nodes
+DT: flattening into 1048576-byte buffer
+DT: built 50548 bytes
+MCFG: not found in ACPI
+[EBS] attempt 0 (irqs enabled)
+[EBS] ExitBootServices returned SUCCESS
+[EBS] SVAM va_base    0x3200000
+[EBS] SVAM va_cursor  0x326C000
+[EBS] SVAM new_kend   0x3400000
+[EBS] SVAM ksize      0x3300000
+[EBS] calling SetVirtualAddressMap
+[EBS] SetVirtualAddressMap returned  0x0
+[EBS] exit_boot_services returned
+[EBS] mmap src    0x3B10B000
+[EBS] mmap dst    0xD5B2000
+[EBS] mmap bytes  0x398
+[EBS] mmap dsz    0x28
+[EBS] mmap in     0x17
+[EBS] mmap out    0x8
+[EBS] boot_args   0xD5A2000
+[EBS] entry       0xC96C488
+[EBS] stack_top   0x3A937FF0
+[EBS] jumping to kernel
+Darwin Kernel Version 25.5.0: Thu Dec 17 09:48:50 UTC 2026; nixbld:xnu-12377.121.6~1/RELEASE_ARM64_BCM2837
+pmap_startup() init/release time: 19222 microsec
+vm_page_bootstrap: 146871 free pages, 52298 wired pages
+VM bootstrap: 73 maps, 128 entries and 16 nodes available
+Maximum number of VM swap files: 100
+vm: "vm_compressor_mode" is 4
+PD-QA7: local controller 0x40000000, virtual timer routed to IRQ on cpu 0
+VM bootstrap done: 71 maps, 104 entries and 12 nodes left
+standard timeslicing quantum is 10000 us
+standard background quantum is 2500 us
+OSLog stream disabled: Logging disabled by ATM
+Long logs support disabled: Logging disabled by ATM
+Firehose disabled: Logging disabled by ATM
+Log queues disabled: Logging disabled by ATM
+[trap_telemetry] trap_telemetry_init
+mig_table_max_displ = 90 mach_kobj_count = 381
+debug_log_init: Error!! gPanicBase is still not initialized
+[    2.432444]:  vm_cache_geometry_colors: 16
+[    2.433385]: do_cacheid() - 65536 bytes Unknown cache (I:32768 D:32768 (separate)), 16-way assoc, 64 bytes/line
+[    2.433634]: [processor_init] processor 0 belongs to processor set 0 of type 0
+[    2.442000]: kprintf initialized
+[    2.442785]: Serial mode specified: 00000003
+[    2.443773]: pe_arm_init_interrupts: args: <ptr>
+[    2.443911]: pe_arm_map_interrupt_controller: soc_phys:  0x3f000000
+[    2.444019]: pe_arm_map_interrupt_controller: failed to find the interrupt-controller.
+[    2.444137]: pe_arm_init_debug: failed to find cpu-debug-interface
+[    2.444626]: Darwin Kernel Version 25.5.0: Thu Dec 17 09:48:50 UTC 2026; nixbld:xnu-12377.121.6~1/RELEASE_ARM64_BCM2837
+[    2.470644]: pmap_startup() init/release time: 19222 microsec
+[    2.471199]: vm_page_bootstrap: 146871 free pages, 52298 wired pages
+[    2.482503]: VM bootstrap: 73 maps, 128 entries and 16 nodes available
+[    2.485110]: Maximum number of VM swap files: 100
+[    2.488123]: vm: "vm_compressor_mode" is 4
+[    2.488414]: PD-QA7: local controller 0x40000000, virtual timer routed to IRQ on cpu 0
+[    2.496222]: VM bootstrap done: 71 maps, 104 entries and 12 nodes left
+[    2.507651]: IOKit IOMD setownership ENABLED
+[    2.507820]: ATM subsystem is initialized
+[    2.512733]: standard timeslicing quantum is 10000 us
+[    2.512847]: standard background quantum is 2500 us
+[    2.513780]: Scheduler: Default of clutch
+[    2.513839]: Setting scheduler priority decay band limit 18
+[    2.513986]: OSLog stream disabled: Logging disabled by ATM
+[    2.514080]: Long logs support disabled: Logging disabled by ATM
+[    2.514231]: Firehose disabled: Logging disabled by ATM
+[    2.514357]: Log queues disabled: Logging disabled by ATM
+[    2.514451]: [trap_telemetry] trap_telemetry_init
+[    2.515818]: BANK subsystem is initialized
+[    2.515973]: mig_table_max_displ = 90 mach_kobj_count = 381
+[    2.517139]: debug_log_init: Error!! gPanicBase is still not initialized
+[    2.537059]: suspend_cluster_powerdown_locked>calling sched_update_powered_cores to suspend powerdown
+iBoot version: 
+iBoot Stage 2 version: 
+PD-IOK 0 pe_prepare_images
+PD-IOK 1 InitIOKit
+PD-IOK 10 IOLibInit
+PD-IOK 11 OSlibkernInit
+PD-IOK 20 IOCPUInitialize
+PD-IOK 21 IOPlatformActionsInitialize
+PD-IOK 22 IORegistryEntry::initialize
+PD-IOK 23 IOService::initialize
+PD-IOK 24 IOCatalogue::initialize
+PD-IOK 25 IOStatistics::initialize
+PD-IOK 26 OSKext::initialize
+PD-IOK 27 IOUserClient::initialize
+PD-IOK 28 IOMemoryDescriptor::initialize
+PD-IOK 29 IORootParent::initialize
+PD-IOK 30 IOReporter::initialize
+PD-IOK 31 IOPMinformeeList lock
+PD-IOK 12 IOMachPortInitialize
+PD-IOK 13 interruptAccountingInit
+PD-IOK 14 new IOPlatformExpertDevice
+PD-IOK 15 gRootNub->init
+PD-IOK 16 attach
+PD-IOK 17 record_startup_extensions
+corecrypto: neo-corecrypto (pd interim) loading
+corecrypto: self tests passed
+corecrypto: kernel prng registered
+AMFI: trust cache module v1, 0 entries
+calling mpo_policy_init for AMFI
+Security policy loaded: PureDarwin Apple Mobile File Integrity (AMFI)
+calling mpo_policy_init for Quarantine
+Security policy loaded: PureDarwin Quarantine (nothing quarantined) (Quarantine)
+amfi: permissive stub registered
+PD-IOK 2 ConfigureIOKit
+PD-IOK 3 PE_init_iokit done
+vm: creating swapout thread
+vm: creating swapfile creation thread
+vm: creating swapfile GC thread
+lockdown_mode: lockdown mode in nvram is off
+calling mpo_policy_init for Sandbox
+Security policy loaded: PureDarwin Sandbox (Sandbox)
+Sandbox: policy registered (label slot 0)
+trust cache: image4/AMFI unavailable; disabled
+trust cache: no image4/AMFI provider; skipping static trust cache
+keepsyms boot arg specified; keeping linkedit segment for symbols.
+IOServicePH::kIOMessageSystemCapabilityChange: will 0xf->0xf
+IOServicePH::systemPowerChange to 0x30
+IOServicePH::kIOMessageSystemCapabilityChange: did 0xf->0xf
+PDBcm2835IC: /arm-io ranges present, 24 bytes
+Copyright (c) 1982, 1986, 1989, 1991, 1993
+	The Regents of the University of California. All rights reserved.
+
+MAC Framework successfully initialized
+using 2988 buffer headers and 2988 cluster IO buffer headers
+IOG flags 0x3 (0x51)
+PDSerialHID: listening for SOH lines on the serial consolePD-CPU: interrupt controller for 1 cpu(s)
+PD-CPU: startCommon begin
+PD-CPU: initCPU
+PD-CPU: registerService
+PD-CPU: startCommon done
+PDArmPlatformExpert: 1 processor(s)
+PDBcm2835IC: up at 0x2000b000, 72 sources (all maske
+d)
+PDArmPlatformExpert: published framebuffer nub, 640x480
+PDArmPlatformExpert: calendar from pdtime 1767225600
+PDArmPlatformExpert: publishing the devices on nvmem
+PDArmPlatformExpert: publishing the devices on soc
+PDArmPlatformExpert: publishing the devices on clocks
+PDDwcOtg: USB power-on: response 0x80000000, state 0x1
+PDDwcOtg: core id 0x4f54294a, hwcfg2 0x250dc016 hwcfg3 0x10000044 hwcfg4 0x00000000
+HID: Legacy shim 2
+ktriage_register_subsystem_strings: set subsystem 8 strings
+mbinit: done [64 MB total pool size, (42/21) split]
+New aio workqueue implementation selected
+dlil_init: Waiting for all the create dlil kernel threads to get scheduled at least once.
+dlil_init: All the created dlil kernel threads have been scheduled at least once. Proceeding.
+tcp_init: MPKL logging unavailable; continuing without TCP packet logging
+esp_init: MPKL logging unavailable; continuing without ESP packet logging
+ifnet_attach: All kernel threads created for interface lo0 have been scheduled at least once. Proceeding.
+skip attaching fsw to lo0 using legacy TX model
+PDHIDEventQueue: published /dev/usb_hid_kbd
+PDHIDEventQueue: published /dev/usb_hid_mouse
+Added memory device md0/rmd0 (01000000/13000000) at <ptr> for 000000000A000000
+BSD root: md0, major 1, minor 0
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+PDDwcOtg: host ready, 8 channels, waiting for a device on the root portvm: initializing swap
+vm: starting swapout thread
+vm: starting swapfile creation thread
+vm: starting swapfile GC thread
+VM Swap Subsystem is ON
+
+load_init_program: attempting to load /sbin/launchd
+PDDwcOtg: root port: device connected at full speed
+PDDwcOtg: device 1: 0409:55aa class 9, ep0 mps 8, speed full
+PDDwcOtg: hub 1: 8 ports, power-on to power-good 2 ms
+PDDwcOtg: device 2: 0627:0001 class 0, ep0 mps 8, speed full
+PDDwcOtg: HID interface 0 on device 2: ep 1 mps 8 every 10 ms, report descriptor 63 bytes
+HID: Legacy shim 2
+com.apple.launchd                1        com.apple.launchd                                                1         *** launchd[1] has started up. ***
+com.apple.launchd                1        com.apple.launchd                                                1         *** Verbose boot, will log to /dev/console. ***
+com.apple.launchd                1        com.apple.launchd                                                1         *** Shutdown logging is enabled. ***
+skip attaching fsw to lo0 using legacy TX model
+PureDarwin: os_assumes failure (code 0x2)
+
+Darwin/arm64 (localhost) (console)
+
+[1m  [7m  #[m  [1m  [0m                                                                                [0m[m  [m  [J                                                     # [K   [?2004heecho usbkbd-worksecho usbkbduname-aechoUSB-KBD-OK[?2004l
+usbkbd-worksecho usbkbduname-aechoUSB-KBD-OK
+[1m  [7m  #[m  [1m  [0m                                                                                [0m[m  [m  [J                                                     # [K   [?2004huuname -a[?2004l
+Darwin puredarwin 25.5.0 Darwin Kernel Version 25.5.0: Thu Dec 17 09:48:50 UTC 2026; nixbld:xnu-12377.121.6~1/RELEASE_ARM64_BCM2837 arm64
+[1m  [7m  #[m  [1m  [0m                                                                                [0m[m  [m  [J                                                     # [K   [?2004heecho USB-KBD-OK[?2004l
+USB-KBD-OK
+[1m  [7m  #[m  [1m  [0m                                                                                [0m[m  [m  [J                                                     # [K   [?2004hpdpowerd: no org.puredarwin.acpi events, nothing to watch

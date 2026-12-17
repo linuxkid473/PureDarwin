@@ -1,0 +1,12 @@
+--- /Volumes/Untitled/PD-pi3-port/tools/bcm2835_property.c.orig	2026-12-17 19:41:33
++++ hw/misc/bcm2835_property.c	2026-12-17 19:41:33
+@@ -168,7 +168,8 @@
+         /* Frame buffer */
+ 
+         case RPI_FWREQ_FRAMEBUFFER_ALLOCATE:
+-            stl_le_phys(&s->dma_as, value + 12, fbconfig.base);
++            /* real GPU firmware returns a bus address (0xC0000000 uncached alias) here */
++            stl_le_phys(&s->dma_as, value + 12, fbconfig.base | 0xC0000000);
+             stl_le_phys(&s->dma_as, value + 16,
+                         bcm2835_fb_get_size(&fbconfig));
+             resplen = 8;
