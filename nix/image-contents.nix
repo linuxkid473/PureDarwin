@@ -901,6 +901,31 @@ let
         boardDtb = yogaDtb;
         bootArgs = "debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0";
       };
+      # Raspberry Pi 3B desktop: the Yoga recipe's userland. neuswc composites on the CPU into IOGOPFramebuffer
+      # (NEUSWC_ENV ARGON_GFX=cpu) and libGL from the msm Mesa bundle draws with llvmpipe, as on the x13s
+      # while it has no GPU driver. Root is an ext4 volume the kernel finds by boot-uuid.
+      piDesktopExtraPackages = imageExtraPackagesArm64Configd
+        ++ lib.optional (sudoArm64Build != null) sudoArm64Build
+        ++ imageExtraPackagesArm64Sc8280xp
+        ++ argonDesktopSc8280xpArm64Packages
+        ++ lib.optional (a690GlArm64Bundle != null) a690GlArm64Bundle
+        ++ [ yogaNeuswcEnv ];
+      # just the userland closure, to build it without assembling the image
+      piDesktopUserland = pkgs.linkFarmFromDrvs "puredarwin-pi3-desktop-userland"
+        (lib.filter lib.isDerivation piDesktopExtraPackages);
+      imageArm64Bcm2837DesktopBuild = let rootUUID = "9a4f2c71-3e8b-4d56-b1a7-6c0e5f2d8b13"; in pkgs.callPackage ../image.nix {
+        baseSystem = splitBaseSystemArm64Sc8280xp;
+        extraPackages = piDesktopExtraPackages;
+        kc = kcArm64Bcm2837ReleaseBuild;
+        xnuLoader = xnuLoaderArm64;
+        apfsprogs = pkgs.apfsprogs;
+        efiBinary = "BOOTAA64.EFI";
+        espMB = 256;
+        rootMB = 4096;
+        inherit rootUUID;
+        imageFileName = "puredarwin-arm64-bcm2837-desktop.img";
+        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 cpus=1 vm_compression_limit=65536 use_contiguous_hint=0";
+      };
       kcArm64Sdm670Build = boardKc "sdm670" kernelArm64Sdm670Build { };
       imageExtraPackages = lib.attrValues imageExtraPackageSet;
       # image-store-minimal plus Nix and a toolchain, a PD guest that builds natively
@@ -2725,6 +2750,8 @@ EOF
       image-arm64-virt = imageArm64VirtBuild;
       image-arm64-virt-debug = imageArm64VirtDebugBuild;
       image-arm64-bcm2837 = imageArm64Bcm2837Build;
+      image-arm64-bcm2837-desktop = imageArm64Bcm2837DesktopBuild;
+      pi3-desktop-userland = piDesktopUserland;
       image-arm64-virt-minimal = imageArm64VirtMinimalBuild;
       image-arm64-virt-pdpolyglot = imageArm64VirtPdpolyglotBuild;
       netboot-arm64-virt-minimal = netbootArm64VirtMinimalBuild;
