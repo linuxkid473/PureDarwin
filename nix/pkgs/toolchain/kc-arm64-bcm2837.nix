@@ -41,6 +41,8 @@ stdenv.mkDerivation {
       codeless+=( -codeless "$CODELESS_DIR/$name" )
     done
 
+    # PDIOSurface's PDAccelerator derives from IOAccelerator (IOGraphicsFamily): list it after that kext, the
+    # collection builder resolves a superclass only from kexts listed before it
     ${kcTools}/bin/kc-builder \
       -kernel "$KERNEL_BIN" \
       -kext "$KEXTS/corecrypto.kext" \
@@ -57,6 +59,14 @@ stdenv.mkDerivation {
       -kext "$KEXTS/IOPCIFamily.kext" \
       -kext "$KEXTS/IOGraphicsFamily.kext" \
       -kext "$KEXTS/IOGOPFramebuffer.kext" \
+      -kext "$KEXTS/PDBcm2835SD.kext" \
+      -kext "$KEXTS/AppleFileSystemDriver.kext" \
+      -kext "$KEXTS/msdosfs.kext" \
+      -kext "$KEXTS/PDIOSurface.kext" \
+      -kext "$KEXTS/PDWatchdog.kext" \
+      -kext "$KEXTS/PDDiskImages2.kext" \
+      -kext "$KEXTS/PDLifs.kext" \
+      -kext "$KEXTS/PDKeyStore.kext" \
       ${lib.concatMapStrings (k: "-kext \"$KEXTS/" + k + ".kext\" ") extraKexts}\
       "''${codeless[@]}" \
       ${lib.optionalString (kcBase != null) "-kc-base ${kcBase}"} \

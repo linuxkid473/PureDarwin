@@ -2,7 +2,11 @@
 #include "PDBcm2835SDDisk.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/task.h>
+#include <libkern/OSAtomic.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <stdarg.h>
 
 #include "bcm2835_emmc_bringup.h"
@@ -124,6 +128,19 @@ PDBcm2835SD::start(IOService *provider)
 		OSData *pb = OSDynamicCast(OSData, provider->getProperty("peripheral-base"));
 		if (pb != NULL && pb->getLength() >= (unsigned)sizeof(uint32_t)) {
 			fPeriphBase = *(const uint32_t *)pb->getBytesNoCopy();
+		} else {
+			/*
+			 * The Pi 3 loader platform gives no peripheral-base: /arm-io has ranges =
+			 * { child base 0, parent (ARM physical) base, size }, bus 0x7E000000 -> 0x3F000000.
+			 */
+			IORegistryEntry *armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+			if (armio != NULL) {
+				OSData *ranges = OSDynamicCast(OSData, armio->getProperty("ranges"));
+				if (ranges != NULL && ranges->getLength() >= 3 * sizeof(uint64_t)) {
+					fPeriphBase = (uint32_t)((const uint64_t *)ranges->getBytesNoCopy())[1];
+				}
+				armio->release();
+			}
 		}
 	}
 	IOLog("PDBcm2835SD: peripheral base 0x%x\n", (unsigned)fPeriphBase);
@@ -272,6 +289,69 @@ pd_map_block(IOPhysicalAddress phys, IOByteCount len, volatile uint8_t **outBase
 	return map;
 }
 
+
+/*
+ * The EMMC base clock from the VideoCore firmware over the property mailbox (Raspberry Pi firmware wiki,
+ * "Mailbox property interface"): tag 0x38001 SET_CLOCK_STATE (clock id 1 = EMMC, state bit 0 on, bit 1 no
+ * wait-for-it needed) then tag 0x30002 GET_CLOCK_RATE. Registers: mailbox 0 at bus 0x7E00B880, offsets
+ * 0x00 read, 0x18 status (bit 31 full, bit 30 empty), 0x20 write (BCM2835 ARM Peripherals datasheet,
+ * and the property interface lives on channel 8). The message is read by the GPU, so it sits in an uncached
+ * buffer below 1 GiB and is passed as a bus address with the 0xC0000000 alias.
+ */
+bool
+PDBcm2835SD::firmwareEmmcClock(uint32_t *hz)
+{
+	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, 4096, 0x3FFFF000ULL);
+	if (buf == NULL) {
+		return false;
+	}
+	volatile uint32_t *m = (volatile uint32_t *)buf->getBytesNoCopy();
+	uint32_t phys = (uint32_t)buf->getPhysicalAddress();
+	bool ok = false;
+
+	IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(
+	    (IOPhysicalAddress)(fPeriphBase + 0xB880), 0x40, kIODirectionOutIn);
+	IOMemoryMap *map = d != NULL ? d->map(kIOMapAnywhere | kIOMapInhibitCache) : NULL;
+	if (d != NULL) {
+		d->release();
+	}
+	if (map == NULL) {
+		buf->release();
+		return false;
+	}
+	volatile uint8_t *mb = (volatile uint8_t *)map->getVirtualAddress();
+
+	uint32_t i = 0;
+	m[i++] = 0; m[i++] = 0;
+	m[i++] = 0x00038001; m[i++] = 8; m[i++] = 8; m[i++] = 1; m[i++] = 1;      // EMMC clock on
+	uint32_t rateTag = i;
+	m[i++] = 0x00030002; m[i++] = 8; m[i++] = 8; m[i++] = 1; m[i++] = 0;      // EMMC base rate
+	m[i++] = 0;
+	m[0] = i * 4;
+	OSMemoryBarrier();
+
+	const uint32_t msg = ((phys & 0x3FFFFFFFu) | 0xC0000000u) & ~0xFu | 8;       // channel 8
+	for (int n = 0; n < 10000 && (*(volatile uint32_t *)(mb + 0x18) & 0x80000000u); n++) {
+		IODelay(10);
+	}
+	*(volatile uint32_t *)(mb + 0x20) = msg;
+	for (int n = 0; n < 20000; n++) {
+		if (!(*(volatile uint32_t *)(mb + 0x18) & 0x40000000u) && *(volatile uint32_t *)(mb + 0x00) == msg) {
+			OSMemoryBarrier();
+			if (m[1] == 0x80000000u && m[rateTag + 4] != 0) {
+				*hz = m[rateTag + 4];
+				ok = true;
+			}
+			break;
+		}
+		IODelay(10);
+	}
+	map->release();
+	buf->release();
+	return ok;
+}
+
 bool
 PDBcm2835SD::bringUpController(void)
 {
@@ -290,7 +370,18 @@ PDBcm2835SD::bringUpController(void)
 	ops.ctx = this;
 
 	uint32_t baseHz = 0;
-	int err = bcm2835_emmc_bringup(&ops, BCM2835_EMMC_CLOCK_OSC, 0, &baseHz);
+	int err;
+	if (firmwareEmmcClock(&baseHz)) {
+		/* the firmware owns the clock: it is running at baseHz, only the pins and the host need setting up */
+		IOLog("PDBcm2835SD: firmware EMMC clock %u Hz\n", baseHz);
+		err = bcm2835_emmc_route_pins(&ops);
+		if (err == BCM2835_EMMC_OK) {
+			err = bcm2835_emmc_reset_host(&ops);
+		}
+	} else {
+		IOLog("PDBcm2835SD: no firmware clock answer, programming the clock manager directly\n");
+		err = bcm2835_emmc_bringup(&ops, BCM2835_EMMC_CLOCK_OSC, 0, &baseHz);
+	}
 	if (err != BCM2835_EMMC_OK) {
 		IOLog("PDBcm2835SD: bring-up failed (%d)\n", err);
 		return false;

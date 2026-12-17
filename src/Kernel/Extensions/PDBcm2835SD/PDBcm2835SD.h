@@ -69,6 +69,7 @@ private:
 	}
 
 	bool     bringUpController(void);
+	bool     firmwareEmmcClock(uint32_t *hz);
 	volatile uint8_t *blockBase(int blk) const;
 	bool     setClock(uint32_t targetHz);
 	bool     waitForInterrupt(uint32_t mask, uint32_t timeoutUs);
