@@ -6043,6 +6043,14 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
 		break;
 	case VM_WIMG_WCOMB:
+#if defined(BCM2837)
+		/*
+		 * Raspberry Pi 3 (Cortex-A53): the GPU's framebuffer lies outside the DRAM xnu manages, and a write-combined
+		 * mapping of it must be Normal Non-Cacheable, as Linux's pgprot_writecombine does. Device-GRE faults on the
+		 * unaligned 16-byte accesses memmove makes into the framebuffer (SIGBUS in the compositor).
+		 */
+		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+#else /* BCM2837 */
 		if (is_dram_addr(pa)) {
 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
 		} else {
@@ -6055,6 +6063,7 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
 			pmap_wcrt_on_non_dram_count_increment_atomic();
 #endif /* DEBUG || DEVELOPMENT */
 		}
+#endif /* BCM2837 */
 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
 		break;
 	case VM_WIMG_WTHRU:
