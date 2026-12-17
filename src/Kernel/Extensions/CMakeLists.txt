@@ -258,6 +258,10 @@ add_subdirectory(PDLifs)
 add_dependencies(kexts PDLifs.kext)
 add_subdirectory(PDSerialHID)
 add_dependencies(kexts PDSerialHID.kext)
+
+# Raspberry Pi 1-3 USB host controller (DesignWare OTG) with its small HID/hub stack
+add_subdirectory(PDDwcOtg)
+add_dependencies(kexts PDDwcOtg.kext)
 add_subdirectory(PDKeyStore)
 add_dependencies(kexts PDKeyStore.kext)
 add_subdirectory(PDEventFD)

@@ -1,0 +1,14 @@
+dwc_otgreg.h in this directory is vendored, unmodified, from FreeBSD.
+
+  Source:   https://github.com/freebsd/freebsd-src  path sys/dev/usb/controller/dwc_otgreg.h
+  Version:  last changed by commit 71625ec9ad2a9bc8c09784fbd23b759830e0ee5f (2023-08-16, "sys: Remove $FreeBSD$: one-line .c comment pattern");
+            fetched 2026-12-17 when main was at bc3caf0dc7d24ddc04a700c677270a4db8df2b6b
+  SHA-256:  39c3041ed59517b5bfa516d2762dc5c6aaa5c3445005fd4b26501ac9a340009e
+  Licence:  SPDX-License-Identifier: BSD-2-Clause, Copyright (c) 2010,2011 Aleksandr Rybalko (full text in the file's own header)
+
+It supplies the DesignWare USB 2.0 OTG register offsets and bit names (a register map is not obtainable from the
+Raspberry Pi/Broadcom datasheet, which defers to Synopsys' proprietary DWC_otg_databook). Nothing from the Linux dwc2
+driver or from any Synopsys driver package was read or used. The BCM2835-specific additions (USB_MDIO_*, USB_VBUS_DRV,
+the repurposed GAHBCFG[4:1] burst bits) come from Broadcom's public "BCM2835 ARM Peripherals" datasheet, chapter 15.
+The hardware sequences in PDDwcOtg.cpp were written from the USB 2.0 specification and the Broadcom datasheet, using
+FreeBSD's dwc_otg.c (also BSD-2-Clause) as a cross-check of register usage.
