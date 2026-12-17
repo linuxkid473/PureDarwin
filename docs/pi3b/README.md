@@ -5,10 +5,11 @@ Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`.
 
 ## Status in one paragraph
 
-Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots to a zsh prompt on QEMU's emulated
-`raspi3b`, and a USB keyboard works there through a new in-tree DesignWare OTG host driver. **None of it has run on a real
-Raspberry Pi.** "Done" in this project means seen working on real hardware, so everything below is partial:
-see [What is and is not verified](#what-is-and-is-not-verified).
+Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots in QEMU's emulated `raspi3b` **from an emulated SD card**
+(GPT, ext4 root found by `boot-uuid`) and runs the **Argon desktop** at 1920x1080: login window, menu bar, Dock and a Terminal
+window, with keyboard and mouse through the new in-tree DesignWare OTG USB host driver. **None of it has run on a real
+Raspberry Pi.** "Done" in this project means seen working on real hardware, so everything below is partial: see
+[What is and is not verified](#what-is-and-is-not-verified).
 
 ## What was done
 
@@ -20,9 +21,10 @@ see [What is and is not verified](#what-is-and-is-not-verified).
 | Interrupt controller kext | `PDArmPlatformExpert` recognises the `bcm2837-io` arm-io node and starts `PDBcm2835IC` (not a GIC); `PDBcm2835IC` finds the peripheral base from the `ranges` property. |
 | USB | New kext `PDDwcOtg`: DesignWare OTG host driver (DMA mode, polling thread) with its own tiny hub and HID stack, publishing a HID device into IOHIDFamily. See [USB driver](#usb-driver-pddwcotg). |
 | Console | `pe_serial.c` (BCM2837 only): program PL011 115200 8N1 for the 48 MHz clock when the divisor is zero, and stop waiting on a TX FIFO that never drains. |
+| Framebuffer mapping | `pmap.c` (BCM2837 only): write-combine on a physical address outside DRAM is Normal Non-Cacheable. Upstream gives Device-GRE there, which faults on a Cortex-A53 for the unaligned 16-byte stores `memmove` makes into the GPU framebuffer (SIGBUS in the compositor). |
 | Timebase | `pe_identify_machine.c` (BCM2837 only): fallback timebase 19.2 MHz instead of 24 MHz. `CNTFRQ_EL0` is still used first. |
-| Nix | `nix/boards.nix` (`kcBase` for the 4K-page layout), `nix/pkgs/toolchain/kc-arm64-bcm2837.nix` (rewritten on the t8010 pattern), `nix/image-contents.nix` (`ramdisk-arm64-bcm2837`), `nix/arm64.nix` (kext install allow-list: add `PDDwcOtg.kext`). |
-| SD driver | `PDBcm2835SD` restored from the `20.5` tag. **Not built, not wired into any collection, not ported to main's APIs.** It drives the Arasan EMMC controller; see the quirk audit for why the Pi 3B SD slot is on SDHOST. |
+| Nix | `nix/boards.nix` (`kcBase` for the 4K-page layout), `nix/pkgs/toolchain/kc-arm64-bcm2837.nix` (rewritten on the t8010 pattern), `nix/image-contents.nix` (`ramdisk-arm64-bcm2837` and `image-arm64-bcm2837-desktop`), `nix/arm64.nix` (kext install allow-list: `PDDwcOtg.kext`, `PDBcm2835SD.kext`). |
+| SD card | `PDBcm2835SD` (restored from the `20.5` tag, ported). Arasan EMMC host, GPIO 48-53 switched to ALT3, EMMC base clock asked from the firmware over the mailbox, PIO transfers. Works in QEMU; see [SD card and Argon desktop](#sd-card-and-argon-desktop-qemu). |
 | Loader | Patch against `PureDarwin/xnu-loader` in [`loader/`](loader/): a `pi3` platform (see below). |
 | QEMU | Four patches in [`qemu/`](qemu/); only `0001` is needed. |
 | Helper scripts / evidence | [`scripts/`](scripts/), [`evidence/`](evidence/). |
@@ -88,24 +90,74 @@ model gaps were not solved and that route was abandoned. They are kept for the r
   `PDDwcOtgHIDNub` and feeds reports into IOHIDFamily's legacy shim, which reaches the console tty.
 * A low/full-speed device behind a high-speed hub uses split transactions (`splitTransact`). **That path has never run.**
 
+## SD card and Argon desktop (QEMU)
+
+What was added after the first milestone (ramdisk root, serial/framebuffer shell):
+
+* **SD driver.** `PDBcm2835SD` finds the peripheral base from `/arm-io` `ranges` (the Pi 3 tree has no `peripheral-base`), matches the
+  DT `compatible` strings `brcm,bcm2835-mmc` / `brcm,bcm2835-sdhci`, asks the firmware for the EMMC base clock
+  (mailbox property tags 0x38001 set clock state and 0x30002 get clock rate, clock id 1) and falls back to programming the clock
+  manager only if the firmware does not answer. It then switches GPIO 48-53 to ALT3 so the card slot, which is wired to SDHOST by
+  default, goes to the EMMC controller. Result in QEMU: card found, `/dev/disk0`, `disk0s1` (ESP), `disk0s2` (ext4 root).
+  The datasheet we have documents only the Arasan EMMC controller (SDHOST is not in it), which is why this route was chosen; the
+  on-board WiFi shares that controller, so WiFi is not available while the SD card uses it.
+* **Root by UUID.** The image boot-args carry `boot-uuid=<root partition UUID>`; the loader turns that into an IOMedia match and
+  the kernel logs `BSD root: disk0s2`.
+* **Kernel collection.** Added `PDBcm2835SD`, `AppleFileSystemDriver`, `msdosfs`, `PDIOSurface`, `PDWatchdog`, `PDDiskImages2`,
+  `PDLifs`, `PDKeyStore`. **Order matters:** the collection builder resolves a superclass only from kexts listed *before* the
+  kext, so a kext deriving from `IOStorageFamily` or `IOGraphicsFamily` classes must be listed after them. Listing `PDIOSurface`
+  and `PDBcm2835SD` too early gave a data abort in `OSMetaClass::postModLoad` (a metaclass whose superclass link pointed into code).
+* **Image.** `nix build .#image-arm64-bcm2837-desktop` assembles the Yoga desktop recipe's userland (neuswc composites on the CPU into
+  `IOGOPFramebuffer`, `ARGON_GFX=cpu`, libGL from the msm Mesa bundle drawing with llvmpipe) on the BCM2837 collection:
+  GPT, 256 MB ESP, 4 GiB ext4 root. A cold build is about 247 derivations (LLVM 21, Mesa, Swift toolchain, Wine, ...) and took about
+  1.5 hours on a 9-core arm64 Linux VM. **The ESP in this image carries the generic arm64 loader, not the `pi3` one**, so the disk is
+  not bootable on a real Pi yet; QEMU boots the kernel collection and boot-args from an initrd instead (below).
+* **Booting it.** `scripts/make-initrd-sdroot.sh <kernel> <boot-args.txt> <out.cpio>` packs just the collection and boot-args;
+  `scripts/run-desktop-vm.sh <name> <sd.img> <initrd.cpio> [cocoa|none]` pads the card to a power of two and starts QEMU with
+  `-drive if=sd`, a USB hub with a keyboard and a mouse behind it, and a serial socket. First boot reaches the login window in about
+  two to three minutes of emulated time and the desktop about a minute and a half after the account is created.
+* **First boot** asks for a password for the default account (the image has none); a throwaway test value was typed through the
+  emulated USB keyboard, in the guest only.
+
+Evidence: `evidence/MILESTONE-5-sd-card-mounted-console.log`, `MILESTONE-6-argon-loginwindow-from-sd.png`,
+`MILESTONE-7-argon-desktop-from-sd.png`, `MILESTONE-8-argon-terminal-uname-from-sd.png` (`uname -a` typed into Terminal.app over USB).
+
+### Debugging notes worth keeping
+
+* Compositor `SIGBUS` at `_platform_memmove + 376`: the faulting instruction was `str q0, [x0]` to an 8-byte-aligned address, i.e. an
+  alignment fault on **Device** memory. xnu's `pmap` maps `VM_WIMG_WCOMB` as Device-GRE when the physical address is outside DRAM,
+  and the Pi's framebuffer is. Apple and Oryon cores tolerate it; a Cortex-A53 does not. QEMU's TCG reproduced it faithfully.
+* QEMU's CPRMAN model does not set `CM_EMMCCTL.BUSY`, so poking the clock manager directly ("clock never started") fails there. The
+  clock manager is not in the public datasheet either, so asking the firmware is the better path on real hardware as well.
+* QEMU's GPIO model switches the SD slot from SDHOST to the EMMC controller when GPIO 48-53 are set to ALT3, as the real board does.
+  QEMU patches `0002`-`0004` (SD on SDHCI by environment variable, SDHOST fixes) were **not needed** for this and are kept only as a record.
+
 ## What is and is not verified
 
 Verified **in QEMU only**: boot to shell (`uname -a`, `hw.ncpu` 1), serial and framebuffer consoles, 1920x1080 framebuffer,
-timer interrupt routing, ramdisk root, mailbox USB power-on, root hub + hub + keyboard enumeration, report descriptor,
-typed text (`uname -a`, `echo USB-KBD-OK`) executed by the shell through the USB path. See `evidence/`.
+timer interrupt routing, ramdisk root, mailbox USB power-on, root hub + hub + keyboard + mouse enumeration, report descriptors,
+typed text reaching the shell and the Argon login window and Terminal.app through the USB path, SD card identification and reads,
+GPT + ext4 root by UUID, launchd, loginwindow, neuswc CPU compositing, Dock, menu bar, Terminal.app. See `evidence/`.
 
 **Not verified / not done:**
 
 * Anything on a real Pi 3B. In particular **split transactions** (the LAN9514 hub is high-speed with the keyboard below it on a real
   board; QEMU's dwc2 model has none), the USB PHY configuration (kept from the core's reset state; `GUSBCFG` is logged at boot so
   a first run shows it), FIFO and AXI behaviour.
-* The real boot path (firmware, then pftf UEFI, then `BOOTAA64.EFI`). Only QEMU's `-kernel` shortcut was run. `image-arm64-bcm2837`
-  is unchanged.
-* SD card boot (this image is ramdisk-root only), SMP (`cpus=1`), Cortex-A53 erratum 843419 (linker fix not applied).
+* The SD card on real hardware: card timing, the GPIO 48-53 switch with real firmware defaults, the firmware's EMMC clock state when the
+  board did not boot from SD, high-capacity and UHS cards. Only 3.3 V default-speed is attempted.
+* The real boot path (firmware, then pftf UEFI, then `BOOTAA64.EFI`). Only QEMU's `-kernel` shortcut was run. The desktop image's
+  ESP has the generic arm64 loader; `image-arm64-bcm2837` is unchanged.
+* Memory and speed of the desktop on a 1 GB, 1.2 GHz Cortex-A53 with llvmpipe: not measured (QEMU's TCG is not a performance proxy).
+* SMP (`cpus=1`), Cortex-A53 erratum 843419 (linker fix not applied), GPU acceleration (none: CPU compositing only), WiFi (shares the EMMC
+  controller), audio, a battery-backed clock (the guest clock starts at 1 Jan 1970/2026).
 * The ramdisk userland was not scanned for AES/SHA/PMULL instructions (the kernel collection was: none).
-* Remaining boot warnings: `pe_arm_map_interrupt_controller: failed to find the interrupt-controller`,
-  `pe_arm_init_debug: failed to find cpu-debug-interface`, `gPanicBase is still not initialized`, launchd
-  `os_assumes failure (code 0x2)`, `hw.model` reads `QEMU Virtual ARM64`. `PDBcm2835IC` still logs the BCM2835 base constant.
+* Remaining noise: `crashreporterd` is killed by an `EXC_GUARD` repeatedly during boot, `com.apple.trustd.agent` fails to bootstrap,
+  `pe_arm_map_interrupt_controller: failed to find the interrupt-controller`, `pe_arm_init_debug: failed to find cpu-debug-interface`,
+  `gPanicBase is still not initialized`, launchd `os_assumes failure (code 0x2)`, `hw.model` reads `QEMU Virtual ARM64`.
+  `PDBcm2835IC` still logs the BCM2835 base constant. None was investigated.
+* Licence flag for maintainers: `bcm2835_emmc_bringup.[ch]` (restored from `20.5`) carries `SPDX-License-Identifier: GPL-2.0-or-later OR MIT`,
+  not the project's `MPL-2.0 OR BSD-2-Clause`. It was not written here; decide whether to relicense or replace it before upstreaming.
 
 The full list of Pi 3B specifics, each with its source and status, is in [`QUIRK-AUDIT.md`](QUIRK-AUDIT.md).
 
