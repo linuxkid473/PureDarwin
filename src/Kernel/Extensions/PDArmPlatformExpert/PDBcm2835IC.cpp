@@ -35,6 +35,20 @@ pd_bcm283x_periph_base(void)
 	OSData *pb = OSDynamicCast(OSData, root->getProperty("peripheral-base"));
 	if (pb != NULL && pb->getLength() >= (unsigned)sizeof(uint32_t)) {
 		base = *(const uint32_t *)pb->getBytesNoCopy();
+	} else {
+		/* the Pi 3 loader platform: /arm-io ranges = { child base 0, parent (ARM physical) base, size } */
+		IORegistryEntry *armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		if (armio != NULL) {
+			OSData *ranges = OSDynamicCast(OSData, armio->getProperty("ranges"));
+			IOLog("PDBcm2835IC: /arm-io ranges %s, %u bytes\n", ranges ? "present" : "absent",
+			    ranges ? (unsigned)ranges->getLength() : 0u);
+			if (ranges != NULL && ranges->getLength() >= 3 * sizeof(uint64_t)) {
+				base = (uint32_t)((const uint64_t *)ranges->getBytesNoCopy())[1];
+			}
+			armio->release();
+		} else {
+			IOLog("PDBcm2835IC: no /arm-io node\n");
+		}
 	}
 	root->release();
 	return base;

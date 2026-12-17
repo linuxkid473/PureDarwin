@@ -618,6 +618,20 @@ pd_platform_is_bcm283x(void)
 		}
 	}
 	root->release();
+
+	/* The Pi 3 loader platform describes the board by its arm-io window rather than by the root compatible list:
+	 * device_type "bcm2837-io", whose "ranges" carry the peripheral base (0x3F000000). */
+	if (!isBcm) {
+		IORegistryEntry *armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		if (armio != NULL) {
+			OSData *type = OSDynamicCast(OSData, armio->getProperty("device_type"));
+			if (type != NULL && type->getLength() >= 11 &&
+			    strncmp((const char *)type->getBytesNoCopy(), "bcm2837-io", 10) == 0) {
+				isBcm = true;
+			}
+			armio->release();
+		}
+	}
 	return isBcm;
 }
 
