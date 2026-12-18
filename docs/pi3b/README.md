@@ -7,7 +7,7 @@ Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`.
 
 Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots in QEMU's emulated `raspi3b` **from an emulated SD card**
 (GPT, ext4 root found by `boot-uuid`) and runs the **Argon desktop** at 1920x1080: login window, menu bar, Dock and a Terminal
-window, with keyboard and mouse through the new in-tree DesignWare OTG USB host driver. **None of it has run on a real
+window, with keyboard and mouse through the new in-tree DesignWare OTG USB host driver, on **four CPUs**. **None of it has run on a real
 Raspberry Pi.** "Done" in this project means seen working on real hardware, so everything below is partial: see
 [What is and is not verified](#what-is-and-is-not-verified).
 
@@ -21,6 +21,7 @@ Raspberry Pi.** "Done" in this project means seen working on real hardware, so e
 | Interrupt controller kext | `PDArmPlatformExpert` recognises the `bcm2837-io` arm-io node and starts `PDBcm2835IC` (not a GIC); `PDBcm2835IC` finds the peripheral base from the `ranges` property. |
 | USB | New kext `PDDwcOtg`: DesignWare OTG host driver (DMA mode, polling thread) with its own tiny hub and HID stack, publishing a HID device into IOHIDFamily. See [USB driver](#usb-driver-pddwcotg). |
 | Console | `pe_serial.c` (BCM2837 only): program PL011 115200 8N1 for the 48 MHz clock when the divisor is zero, and stop waiting on a TX FIFO that never drains. |
+| SMP | Cores 1-3 are released through the firmware spin table, with per-core timer interrupts and IPIs over the BCM2836 local mailboxes. Works in QEMU; see [Four CPUs](#four-cpus-qemu). |
 | Framebuffer mapping | `pmap.c` (BCM2837 only): write-combine on a physical address outside DRAM is Normal Non-Cacheable. Upstream gives Device-GRE there, which faults on a Cortex-A53 for the unaligned 16-byte stores `memmove` makes into the GPU framebuffer (SIGBUS in the compositor). |
 | Timebase | `pe_identify_machine.c` (BCM2837 only): fallback timebase 19.2 MHz instead of 24 MHz. `CNTFRQ_EL0` is still used first. |
 | Nix | `nix/boards.nix` (`kcBase` for the 4K-page layout), `nix/pkgs/toolchain/kc-arm64-bcm2837.nix` (rewritten on the t8010 pattern), `nix/image-contents.nix` (`ramdisk-arm64-bcm2837` and `image-arm64-bcm2837-desktop`), `nix/arm64.nix` (kext install allow-list: `PDDwcOtg.kext`, `PDBcm2835SD.kext`). |
@@ -132,6 +133,32 @@ Evidence: `evidence/MILESTONE-5-sd-card-mounted-console.log`, `MILESTONE-6-argon
 * QEMU's GPIO model switches the SD slot from SDHOST to the EMMC controller when GPIO 48-53 are set to ALT3, as the real board does.
   QEMU patches `0002`-`0004` (SD on SDHCI by environment variable, SDHOST fixes) were **not needed** for this and are kept only as a record.
 
+## Four CPUs (QEMU)
+
+The image boots with `cpus=1` by default (the safe setting while there is no real hardware result); remove that boot-arg, or
+use `cpus=4`, to run all four cores. In QEMU `hw.ncpu` and `hw.activecpu` read 4, the Argon desktop runs, and eight busy
+processes showed about 2.6 CPUs of work with a load average of 3.6, so work really is scheduled across cores.
+
+How it works:
+
+* **Release.** The Pi firmware's stub parks cores 1-3 in a `wfe` loop that polls a 64-bit flag at physical `0xd8 + 8 * core` and
+  branches to a non-zero value with the MMU off. QEMU's `raspi3b` copies that protocol. `PDArmCPU::startCPU` uses the existing
+  mmu-off trampoline and writes its address there (`pd_bcm2837_spin_release` in `sleh.c`), then `sev`. If the device tree names
+  `/psci` (TF-A under pftf UEFI) the existing PSCI `CPU_ON` path is used instead.
+* **Interrupts.** The Pi 3 has no GIC. Each core's virtual-timer interrupt and mailbox 0 are routed to IRQ in the BCM2836
+  ARM-local controller (`pd_bcm2837_cpu_setup`). The core number comes from `MPIDR_EL1` Aff0 because the local controller's
+  registers are banked by it.
+* **IPIs.** A scheduler IPI sets a bit in the target core's mailbox 0 (`0x40000080 + 0x10 * core`); the IRQ handler sees the
+  mailbox source bit, writes the value back to the clear register (`0x400000C0 + 0x10 * core`) and calls `cpu_signal_handler`.
+* **Linking.** The four `pd_bcm2837_*` functions exist as stubs in every arm64 kernel, so the shared platform kext links on all
+  boards, and they are listed in `config/Unsupported.arm64.exports`. Without that export the kext's import resolved to nothing
+  and the first call panicked.
+
+Not verified: cores 1-3 on a real Pi. In particular the Cortex-A53's SMP coherency bit has to be set before the cores' caches are
+shared; the stock firmware stub is expected to do that, nothing here checks it. If a real boot hangs after the
+`PD-CPU: PSCI CPU_ON` lines, boot with `cpus=1`. Also untested: CPU hotplug and sleep, cluster-wide cache maintenance beyond what
+the generic code does, and timing under real contention (QEMU runs the four cores on one host thread).
+
 ## What is and is not verified
 
 Verified **in QEMU only**: boot to shell (`uname -a`, `hw.ncpu` 1), serial and framebuffer consoles, 1920x1080 framebuffer,
@@ -149,7 +176,7 @@ GPT + ext4 root by UUID, launchd, loginwindow, neuswc CPU compositing, Dock, men
 * The real boot path (firmware, then pftf UEFI, then `BOOTAA64.EFI`). Only QEMU's `-kernel` shortcut was run. The desktop image's
   ESP has the generic arm64 loader; `image-arm64-bcm2837` is unchanged.
 * Memory and speed of the desktop on a 1 GB, 1.2 GHz Cortex-A53 with llvmpipe: not measured (QEMU's TCG is not a performance proxy).
-* SMP (`cpus=1`), Cortex-A53 erratum 843419 (linker fix not applied), GPU acceleration (none: CPU compositing only), WiFi (shares the EMMC
+* Four CPUs on real hardware (see above), Cortex-A53 erratum 843419 (linker fix not applied), GPU acceleration (none: CPU compositing only), WiFi (shares the EMMC
   controller), audio, a battery-backed clock (the guest clock starts at 1 Jan 1970/2026).
 * The ramdisk userland was not scanned for AES/SHA/PMULL instructions (the kernel collection was: none).
 * Remaining noise: `crashreporterd` is killed by an `EXC_GUARD` repeatedly during boot, `com.apple.trustd.agent` fails to bootstrap,

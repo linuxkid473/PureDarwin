@@ -1,0 +1,22 @@
+PD-QA7: local controller 0x40000000, virtual timer and mailbox 0 (IPI) routed to IRQ on cpu 0
+[    0.353428]: PD-QA7: local controller 0x40000000, virtual timer and mailbox 0 (IPI) routed to IRQ on cpu 0
+PD-CPU: interrupt controller for 4 cpu(s)
+PD-CPU: startCommon begin
+PD-CPU: initCPU
+PD-CPU: registerServiceHID: Legacy shim 2
+PD-CPU: startCommon done
+PD-CPU: PSCI CPU_ON cpu 1 mpidr 0x1 tramp 0xca25000 entry 0xa76e00c args 0xa517060 data 0xb8bfd80 -> 0
+PD-CPU: cpu 1 trampoline marker reached after 0 ms
+PD-CPU: cpu 1 xnu progress marker 3 after 0 ms
+PD-CPU: cpu 1 trampP DtKaerygSetto r0ex:< pAtprp>l elKre y0Sxt<oprter >p uvbilritsbhaesde 0x<ptr> physbase 0x93ff000; running bias 0x<ptr>
+PD-CPU: cpu 1 secondary sp 0x<ptr> cpudata 0xb8bfd80 (handed 0xb8bfd80)
+PD-CPU: PSCI CPU_ON cpu 2 mpidr 0x2 tramp 0xca79000 entry 0xa76e00c args 0xa517060 data 0xb8c3d80 -> 0
+PD-CPU: cpu 2 trampoline marker reached after 0 ms
+PD-CPU: cpu 2 xnu progress marker 3 after 0 ms
+PD-CPU: cpu 2 tramp target 0x<ptr> lr 0x<ptr> virtbase 0x<ptr> physbase 0x93ff000; running bias 0x<ptr>
+PD-CPU: cpu 2 secondary sp 0x<ptr> cpudata 0xb8c3d80 (handed 0xb8c3d80)
+PD-CPU: PSCI CPU_ON cpu 3 mpidr 0x3 tramp 0xca78000 entry 0xa76e00c args 0xa517060 data 0xb8c7d80 -> 0
+PD-CPU: cpu 3 trampoline marker reached after 0 ms
+PD-CPU: cpu 3 xnu progress marker 3 after 0 ms
+PD-CPU: cpu 3 tramp target 0x<ptr> lr 0x<ptr> virtbase 0x<ptr> physbase 0x93ff000; running bias 0x<ptr>
+PD-CPU: cpu 3 secondary sp 0x<ptr> cpudata 0xb8c7d80 (handed 0xb8c7d80)
