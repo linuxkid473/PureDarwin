@@ -127,6 +127,12 @@ __asm__(
 // the secondary writes 0xd1 here once it runs the trampoline
 #define PD_TRAMP_MARKER_OFF	0x100
 
+// Raspberry Pi 3 (BCM2836 local controller, no GIC): implemented in the kernel's sleh.c, stubs on other boards
+extern "C" bool pd_bcm2837_present(void);
+extern "C" void pd_bcm2837_cpu_setup(unsigned core);
+extern "C" void pd_bcm2837_send_ipi(unsigned core);
+extern "C" kern_return_t pd_bcm2837_spin_release(unsigned core, uint64_t entry_pa);
+
 extern "C" volatile uint32_t pd_smp_marker;
 extern "C" volatile uint64_t pd_smp_diag[8];
 
@@ -347,6 +353,17 @@ PDArmCPU::probe(IOService *provider, SInt32 *score)
 	return this;
 }
 
+// the scheduler IPI: the local controller's mailbox 0 on the Pi 3, an SGI on a GIC
+static void
+pd_send_ipi(uint64_t mpidr)
+{
+	if (pd_bcm2837_present()) {
+		pd_bcm2837_send_ipi((unsigned)(mpidr & 3));
+	} else {
+		PDArmGIC_send_ipi(mpidr);
+	}
+}
+
 bool
 PDArmCPU::startCommon(void)
 {
@@ -392,20 +409,30 @@ PDArmCPU::initCPU(bool boot)
 	}
 
 	if (pdCpuNumber != 0) {
-		PDArmGIC_init_cpu(pdCpuNumber);
+		if (pd_bcm2837_present()) {
+			pd_bcm2837_cpu_setup(pdPhysId);
+		} else {
+			PDArmGIC_init_cpu(pdCpuNumber);
+		}
 		pd_enable_cpu_interrupt(cpuIC, this, pdCpuNumber);
-		PDArmGIC_enable_cpu(pdCpuNumber);
+		if (!pd_bcm2837_present()) {
+			PDArmGIC_enable_cpu(pdCpuNumber);
+		}
 		setCPUState(kIOCPUStateRunning);
 		// xnu clears SIGPdisabled only when a CPU first takes an IPI,
 		// and cpu_signal() fails until it does. This one waits until we unmask
-		PDArmGIC_send_ipi(pdPhysId);
+		pd_send_ipi(pdPhysId);
 		return;
 	}
 
 	pd_enable_cpu_interrupt(cpuIC, this, pdCpuNumber);
-	PDArmGIC_enable();
+	if (pd_bcm2837_present()) {
+		pd_bcm2837_cpu_setup(pdPhysId);
+	} else {
+		PDArmGIC_enable();
+	}
 	setCPUState(kIOCPUStateRunning);
-	PDArmGIC_send_ipi(pdPhysId);
+	pd_send_ipi(pdPhysId);
 }
 
 void
@@ -431,7 +458,9 @@ PDArmCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 	}
 	// at EL2 on an Apple SoC there is no EL3 monitor: start cores the way iBoot leaves them to be
 	bool apple_direct = pd_is_apple_soc() && (__builtin_arm_rsr64("CurrentEL") >> 2) == 2;
-	if (!apple_direct && !pd_psci_available()) {
+	// the Pi 3's firmware stub parks the other cores on a spin table unless the device tree names PSCI (TF-A under UEFI)
+	bool spin_table = pd_bcm2837_present() && pd_psci_dt_method() < 0;
+	if (!apple_direct && !spin_table && !pd_psci_available()) {
 		PD_LOG("PD-CPU: cpu %u not started, PSCI_VERSION failed\n", pdCpuNumber);
 		return KERN_FAILURE;
 	}
@@ -472,6 +501,8 @@ PDArmCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 
 	if (apple_direct) {
 		ret = pd_apple_cpu_start(pdCpuNumber, pdPhysId, tramp_pa) ? 0 : -1;
+	} else if (spin_table) {
+		ret = pd_bcm2837_spin_release(pdPhysId & 3, tramp_pa) == KERN_SUCCESS ? 0 : -1;
 	} else {
 		ret = pd_psci_call(PSCI_FN64_CPU_ON, pdPhysId, tramp_pa, pdCpuNumber,
 		    pd_psci_use_smc);
@@ -531,7 +562,7 @@ PDArmCPU::signalCPU(IOCPU *target)
 	PDArmCPU *t = OSDynamicCast(PDArmCPU, target);
 
 	if (t != NULL) {
-		PDArmGIC_send_ipi(t->pdPhysId);
+		pd_send_ipi(t->pdPhysId);
 	}
 }
 

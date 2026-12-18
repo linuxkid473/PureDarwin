@@ -29,6 +29,10 @@ _pd_smp_diag
 _pd_serial_line_register
 _pd_serial_line_feed
 _pd_gic_current_spi
+_pd_bcm2837_present
+_pd_bcm2837_cpu_setup
+_pd_bcm2837_send_ipi
+_pd_bcm2837_spin_release
 _PE_console_mirror_putc
 _msgbufp
 _pd_dump_threads

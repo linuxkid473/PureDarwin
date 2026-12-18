@@ -290,7 +290,7 @@ extern void arm64_thread_exception_return(void) __dead2;
 
 // Also needed without Apple IPI registers:
 // GIC SGIs carry the scheduler IPIs on this platform, dispatched from sleh_fiq()
-#if defined(HAS_IPI) || HAS_GICV3_FIQ || defined(SUN50I)
+#if defined(HAS_IPI) || HAS_GICV3_FIQ || defined(SUN50I) || defined(BCM2837)
 void cpu_signal_handler(void);
 #endif
 #if defined(HAS_IPI)
@@ -3968,16 +3968,84 @@ STARTUP(KMEM, STARTUP_RANK_LAST, pd_sun50i_gic_startup);
 // peripherals' interrupts come through the VideoCore ARMCTRL controller (PDBcm2835IC) as local source "GPU".
 static vm_offset_t pd_bcm2837_local;
 
+// the core this code runs on, from MPIDR_EL1 Aff0: the local controller's registers are banked by it
+static inline unsigned
+pd_bcm2837_core(void)
+{
+	return (unsigned)(__builtin_arm_rsr64("MPIDR_EL1") & 3);
+}
+
 static void
 pd_bcm2837_local_startup(void)
 {
 	pd_bcm2837_local = ml_io_map(BCM2837_LOCAL_BASE_PHYS, BCM2837_LOCAL_SIZE);
-	// boot cpu: the virtual timer raises an IRQ, no FIQ and no mailbox routing yet
+	// boot cpu: the virtual timer raises an IRQ, and mailbox 0 carries the scheduler's IPIs
 	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_TIMER_IRQCNTL) = BCM2837_TIMER_IRQ_CNTV;
-	printf("PD-QA7: local controller 0x%llx, virtual timer routed to IRQ on cpu 0\n",
+	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_MBOX_IRQCNTL) = 1u;
+	printf("PD-QA7: local controller 0x%llx, virtual timer and mailbox 0 (IPI) routed to IRQ on cpu 0\n",
 	    (unsigned long long)BCM2837_LOCAL_BASE_PHYS);
 }
 STARTUP(KMEM, STARTUP_RANK_LAST, pd_bcm2837_local_startup);
+
+bool pd_bcm2837_present(void);
+bool
+pd_bcm2837_present(void)
+{
+	return pd_bcm2837_local != 0;
+}
+
+// Per-core interrupt routing, for the core number given (the platform kext calls this for each secondary
+// before it unmasks interrupts): the virtual timer and mailbox 0 raise an IRQ on that core.
+void pd_bcm2837_cpu_setup(unsigned core);
+void
+pd_bcm2837_cpu_setup(unsigned core)
+{
+	core &= 3;
+	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_TIMER_IRQCNTL + 4 * core) = BCM2837_TIMER_IRQ_CNTV;
+	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_MBOX_IRQCNTL + 4 * core) = 1u;
+	__builtin_arm_dsb(DSB_SY);
+}
+
+// The scheduler IPI: set a bit in the target core's mailbox 0 (BCM2836 ARM-local peripherals, "Quad-A7 control"):
+// its IRQ source bit then reads as pending until the handler writes the bit back to the clear register.
+void pd_bcm2837_send_ipi(unsigned core);
+void
+pd_bcm2837_send_ipi(unsigned core)
+{
+	__builtin_arm_dsb(DSB_SY);
+	*(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_MBOX_SET + 0x10 * (core & 3)) = 1u;
+	__builtin_arm_dsb(DSB_SY);
+}
+
+// Release a parked core. The Pi firmware's stub (and QEMU's raspi board, which copies it) parks cores 1-3 in
+// a wfe loop reading a 64-bit flag at physical 0xd8 + 8 * core and branches to a non-zero value with the MMU off.
+kern_return_t pd_bcm2837_spin_release(unsigned core, uint64_t entry_pa);
+kern_return_t
+pd_bcm2837_spin_release(unsigned core, uint64_t entry_pa)
+{
+	static vm_offset_t spin;
+
+	if (spin == 0) {
+		spin = ml_io_map(0, PAGE_SIZE);
+	}
+	if (spin == 0) {
+		return KERN_FAILURE;
+	}
+	*(volatile uint64_t *)(spin + 0xd8 + 8 * (core & 3)) = entry_pa;
+	__builtin_arm_dsb(DSB_SY);
+	__asm__ volatile ("sev" ::: "memory");
+	return KERN_SUCCESS;
+}
+#else /* BCM2837 */
+// the platform kext calls these on every arm64 board; only the Raspberry Pi 3 kernel has a local controller
+bool pd_bcm2837_present(void);
+bool pd_bcm2837_present(void) { return false; }
+void pd_bcm2837_cpu_setup(unsigned core);
+void pd_bcm2837_cpu_setup(unsigned core) { (void)core; }
+void pd_bcm2837_send_ipi(unsigned core);
+void pd_bcm2837_send_ipi(unsigned core) { (void)core; }
+kern_return_t pd_bcm2837_spin_release(unsigned core, uint64_t entry_pa);
+kern_return_t pd_bcm2837_spin_release(unsigned core, uint64_t entry_pa) { (void)core; (void)entry_pa; return KERN_FAILURE; }
 #endif /* BCM2837 */
 
 #if HAS_GICV3_FIQ
@@ -4111,7 +4179,18 @@ sleh_irq(arm_saved_state_t *state)
 #endif /* SUN50I */
 #if defined(BCM2837)
 	if (pd_bcm2837_local != 0) {
-		uint32_t src = *(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_IRQ_SOURCE + 4 * cdp->cpu_number);
+		const unsigned core = pd_bcm2837_core();
+		uint32_t src = *(volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_IRQ_SOURCE + 4 * core);
+		if (src & BCM2837_SRC_MBOX(0)) {
+			// the scheduler IPI: read and write back the mailbox to drop the pending bit, then run the handler
+			volatile uint32_t *mbox = (volatile uint32_t *)(pd_bcm2837_local + BCM2837_LOCAL_MBOX_CLR + 0x10 * core);
+			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+			*mbox = *mbox;
+			__builtin_arm_dsb(DSB_SY);
+			cpu_signal_handler();
+			sleh_interrupt_handler_epilogue();
+			return;
+		}
 		if (src & BCM2837_SRC_CNTVIRQ) {
 			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
 			cdp->cpu_decrementer = -1;
