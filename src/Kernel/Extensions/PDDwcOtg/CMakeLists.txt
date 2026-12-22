@@ -36,6 +36,8 @@ target_include_directories(PDDwcOtg.kext PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../IOHIDFamily
 )
 target_link_libraries(PDDwcOtg.kext PRIVATE xnu_kernel_private_headers)
+# IONetworkingFamily is built with its private SPI, a subclass must be too or their vtables disagree
+target_compile_definitions(PDDwcOtg.kext PRIVATE __PRIVATE_SPI__)
 target_compile_options(PDDwcOtg.kext PRIVATE
     "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/../IOHIDFamily/include/pd_hid_compat.h"
     -Wno-sign-conversion -Wno-implicit-int-conversion -Wno-shorten-64-to-32 -Wno-unused-function)
