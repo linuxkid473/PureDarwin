@@ -23,8 +23,10 @@ cp "$IN" "$OUT"
 DEV=/dev/$(diskutil image attach --noMount "$OUT" | awk '/disk[0-9]/{print $1; exit}' | sed 's|^/dev/||')
 diskutil mount "${DEV}s1" >/dev/null
 MP=$(diskutil info "${DEV}s1" | sed -n 's/.*Mount Point: *//p')
-cp "$FW/bootcode.bin" "$FW/start.elf" "$FW/fixup.dat" "$FW/bcm2710-rpi-3-b.dtb" "$W/config.txt" "$W/initrd.cpio" "$MP/"
+cp "$FW/bootcode.bin" "$FW/start.elf" "$FW/fixup.dat" "$W/config.txt" "$W/initrd.cpio" "$MP/"
 cp "$LOADER" "$MP/kernel8.img"
+# the GPU node is disabled in the stock tree and the loader leaves such nodes out
+python3 -I "$(dirname "$0")/enable-v3d-dtb.py" "$FW/bcm2710-rpi-3-b.dtb" "$MP/bcm2710-rpi-3-b.dtb"
 sync
 diskutil unmount "${DEV}s1" >/dev/null
 diskutil eject "$DEV" >/dev/null; DEV=

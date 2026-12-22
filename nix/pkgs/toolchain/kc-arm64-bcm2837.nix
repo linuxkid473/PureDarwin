@@ -8,7 +8,7 @@
 , kernel
 , kernelSource
 , kexts
-# more kext bundle names from the same set, for drivers added on top (storage, usb, hid)
+# drivers added on top: kext bundle names from the same set, or full paths to kexts built elsewhere
 , extraKexts ? [ ]
 # where the collection header goes: the 4K-page layout xnu-loader's pi3 platform expects (as sun50i and virt4k)
 , kcBase ? null
@@ -67,7 +67,7 @@ stdenv.mkDerivation {
       -kext "$KEXTS/PDDiskImages2.kext" \
       -kext "$KEXTS/PDLifs.kext" \
       -kext "$KEXTS/PDKeyStore.kext" \
-      ${lib.concatMapStrings (k: "-kext \"$KEXTS/" + k + ".kext\" ") extraKexts}\
+      ${lib.concatMapStrings (k: "-kext \"" + (if lib.hasPrefix "/" k then k else "$KEXTS/" + k + ".kext") + "\" ") extraKexts}\
       "''${codeless[@]}" \
       ${lib.optionalString (kcBase != null) "-kc-base ${kcBase}"} \
       -o kernel

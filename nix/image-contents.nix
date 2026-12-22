@@ -54,6 +54,7 @@
 , kextsArm64Build
 , drmMsmArm64Build ? null
 , drmPanfrostArm64Build ? null
+, drmVc4Arm64Build ? null
 , drmNouveauArm64Build ? null
 , nouveauFirmwareGm20b ? null
 , tegra210XusbFirmware ? null
@@ -764,7 +765,13 @@ let
           "PDStubAppleFirmwareUpdateKext" "PDStubAppleS5L8960XWatchDogTimer" ];
       }).overrideAttrs { pname = "puredarwin-kc-arm64-s8000"; };
       kcArm64T8010ReleaseBuild = boardKc "t8010" kernelArm64T8010Build { };
-      kcArm64Bcm2837ReleaseBuild = boardKc "bcm2837" kernelArm64Bcm2837Build { };
+      # the drm layer and the videocore iv driver ride along, the V3D attaches only with pdvc4=1
+      kcArm64Bcm2837ReleaseBuild = boardKc "bcm2837" kernelArm64Bcm2837Build {
+        extraKexts = [
+          "${drmVc4Arm64Build}/System/Library/Extensions/PDDRMDri.kext"
+          "${drmVc4Arm64Build}/System/Library/Extensions/PDDRMvc4.kext"
+        ];
+      };
       kcArm64Bcm2837DebugBuild = boardKc "bcm2837" kernelArm64Bcm2837DebugBuild { };
       # 4KB-page VIRT: the collection header sits at the classic ARM64_KC_BASE
       kcArm64Virt4kDebugBuild = boardKc "virt4k" kernelArm64Virt4kDebugBuild { };

@@ -125,6 +125,8 @@ elseif(PUREDARWIN_ARM64)
         add_subdirectory(PDDRMmsm)
         # the h616/h618 mali-g31 over the panfrost uapi
         add_subdirectory(PDDRMpanfrost)
+        # videocore iv on the raspberry pi 3b
+        add_subdirectory(PDDRMvc4)
         # gm20b on tegra210, from the drm-kmod tree that carries linux's nouveau
         if(EXISTS "${PD_DRMKMOD_DIR}/drivers/gpu/drm/nouveau")
             add_subdirectory(PDDRMnouveau)

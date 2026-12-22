@@ -1,0 +1,11 @@
+Vendored unmodified from Mesa 26.1.6 (mesa_26.1.6.orig.tar.xz), MIT licence, Copyright Broadcom; each file
+carries its notice.
+
+  vc4_drv.h vc4_gem.c vc4_packet.h vc4_render_cl.c vc4_validate.c vc4_validate_shaders.c
+      src/gallium/drivers/vc4/kernel/   (Mesa's mirror of the kernel checks, built there for its simulator)
+  vc4_qpu_defines.h
+      src/gallium/drivers/vc4/
+  ../include/uapi/drm/vc4_drm.h
+      include/drm-uapi/
+
+The Linux vc4 kernel driver (GPL-2.0) was not read for PDDRMvc4. None of these files is compiled yet.

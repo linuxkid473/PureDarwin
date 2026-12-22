@@ -1,15 +1,23 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # VideoCore IV (vc4) on the Raspberry Pi 3B: plan
 
-Status 2026-12-22: plan only. Nothing is ported, built or tested yet.
+Status 2026-12-22: licence option A (clean room, MIT) chosen. Stage 1 is partly done: the empty `PDDRMvc4` builds, is in
+the BCM2837 collection (0x67e000 bytes left below the kernel) and, in QEMU on one core, matches the V3D node and the
+desktop boots. The `withVc4Drm` Mesa is not done. Nothing has run on a real Pi.
+
+The stock device tree has the V3D node `disabled` and xnu-loader drops such nodes, so the card's tree has to be patched
+(`scripts/enable-v3d-dtb.py`, run by `make-sdcard-boot.sh`).
+
+One QEMU boot on four cores panicked (ticket spinlock timeout) after reaching the desktop. It was not repeated or
+compared with the old collection, so whether this change matters for it is unknown.
 
 ## What exists
 
 | Piece | State |
 |---|---|
-| LinuxKPI and DRM | `src/Kernel/fbsdkpi` (FreeBSD linuxkpi, drm-kmod core, PD's `/dev/dri`). Runs on arm64 for `PDDRMmsm` and `PDDRMpanfrost`, device-tree matched through `PDDRMPlatformDevice.cpp`. Not in the BCM2837 collection. |
+| LinuxKPI and DRM | `src/Kernel/fbsdkpi` (FreeBSD linuxkpi, drm-kmod core, PD's `/dev/dri`). Runs on arm64 for `PDDRMmsm` and `PDDRMpanfrost`, device-tree matched through `PDDRMPlatformDevice.cpp`. Added to the BCM2837 collection on this branch. |
 | Closest precedent | `PDDRMpanfrost`: a clean-room driver of about 900 lines over an MIT uapi, opt-in by boot-arg. |
-| vc4 code in the tree | None (kernel or Mesa). |
+| vc4 code in the tree | `PDDRMvc4`: matching only, with Mesa's MIT files vendored but not compiled. No Mesa vc4 build yet. |
 | Compositor | neuswc with `ARGON_GFX=cpu` (pixman). Its GL renderer (`neuwld/gl.c`) tries core 3.2, then 3.1, then falls back to GL 2.1 with GLSL 1.20. |
 | Mesa | 26.1.6, `nix/pkgs/mesa/mesa.nix`, one `with<Driver>Drm` switch per GPU. No vc4 switch. |
 | KC space | 0x9c3000 bytes (about 9.8 MB) free below the kernel in the current BCM2837 collection. |
