@@ -30,6 +30,7 @@ struct pd_vc4_dev {
 	u64 seqno;
 	unsigned int failed_jobs;
 	unsigned int done_jobs;
+	unsigned int lost_jobs, retries, kicks;
 	u32 cs_seen;		// thread status bits of the running job
 
 	// the firmware mailbox, kept for power cycling a hung V3D

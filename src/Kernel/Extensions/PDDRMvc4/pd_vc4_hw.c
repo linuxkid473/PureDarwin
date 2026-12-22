@@ -65,7 +65,11 @@
 #define CLOCK_V3D		5
 #define DOMAIN_V3D		11	// as this tag numbers the domains, from 1
 
-#define JOB_TIMEOUT_MS		2000
+#define JOB_TIMEOUT_MS		400
+#define JOB_ATTEMPTS		4
+#define CTCS_HALTED		(1u << 4)	// CTSUBS: stopped at halt while not running, writing it resumes
+#define CTCS_RUN		(1u << 5)
+#define JOB_MAX_KICKS		32
 
 static inline u32
 v3d_rd(struct pd_vc4_dev *v, u32 reg)
@@ -295,11 +299,13 @@ job_dump(struct pd_vc4_dev *v, const char *what)
 
 // waits for the thread's flush/frame count to move, feeding the binner memory when it asks
 static int
-job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, unsigned int *blocks_used)
+job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, u32 ca_reg, u32 end, unsigned int *blocks_used)
 {
 	ktime_t start = ktime_get();
+	unsigned int kicks = 0;
 
 	for (;;) {
+		u32 cs;
 		s64 us;
 
 		if ((v3d_rd(v, count_reg) & 0xff) != 0)
@@ -311,9 +317,16 @@ job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, unsigned int *blocks_u
 			v3d_wr(v, V3D_INTCTL, INT_OUTOMEM);
 			(*blocks_used)++;
 		}
-		// the error bit shows on lists that go on to finish, so it is only remembered for the log
-		v->cs_seen |= v3d_rd(v, cs_reg);
+		cs = v3d_rd(v, cs_reg);
+		v->cs_seen |= cs;
 		us = ktime_us_delta(ktime_get(), start);
+		// a thread that stopped with list left is sent on its way again
+		if (us > 100 && (cs & (CTCS_RUN | CTCS_HALTED)) == CTCS_HALTED && v3d_rd(v, ca_reg) != end &&
+		    kicks < JOB_MAX_KICKS) {
+			v3d_wr(v, cs_reg, CTCS_HALTED);
+			kicks++;
+			v->kicks++;
+		}
 		if (us > JOB_TIMEOUT_MS * 1000)
 			return -ETIMEDOUT;
 		if (us < 200)
@@ -323,12 +336,11 @@ job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, unsigned int *blocks_u
 	}
 }
 
-// the caller holds job_lock
-int
-pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
+static int
+job_run_once(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 {
 	unsigned int blocks_used = 0;
-	int error = 0;
+	int error;
 
 	dsb_sy();		// the lists and buffers written through write-combining reach memory first
 	v->cs_seen = 0;
@@ -343,30 +355,44 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	if (exec->ct0ca != exec->ct0ea) {
 		v3d_wr(v, V3D_CT0CA, exec->ct0ca);
 		v3d_wr(v, V3D_CT0EA, exec->ct0ea);
-		error = job_wait(v, V3D_BFC, V3D_CT0CS, &blocks_used);
+		error = job_wait(v, V3D_BFC, V3D_CT0CS, V3D_CT0CA, exec->ct0ea, &blocks_used);
 		if (error != 0) {
 			job_dump(v, "binning failed");
-			goto reset;
+			return error;
 		}
 	}
 	v3d_wr(v, V3D_CT1CA, exec->ct1ca);
 	v3d_wr(v, V3D_CT1EA, exec->ct1ea);
-	error = job_wait(v, V3D_RFC, V3D_CT1CS, &blocks_used);
+	error = job_wait(v, V3D_RFC, V3D_CT1CS, V3D_CT1CA, exec->ct1ea, &blocks_used);
 	if (error != 0) {
 		job_dump(v, "rendering failed");
-		goto reset;
+		return error;
 	}
 	dsb_sy();
-	// the first few say in the log that the V3D works
-	if (v->done_jobs < 8)
-		dev_info(&v->pdev->dev, "vc4: job %u done, thread status seen 0x%x, errstat 0x%x\n", v->done_jobs + 1,
-		    v->cs_seen, v3d_rd(v, V3D_ERRSTAT));
-	if (++v->done_jobs % 600 == 0)
-		dev_info(&v->pdev->dev, "vc4: %u jobs done, %u failed\n", v->done_jobs, v->failed_jobs);
 	return 0;
+}
 
-reset:
-	threads_reset(v);
-	power_cycle(v);
+// the caller holds job_lock. The lists and tile memory are set up again by each run, so a job that hung is run again
+int
+pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
+{
+	int error = -EIO;
+
+	for (unsigned int attempt = 0; attempt < JOB_ATTEMPTS && error != 0; attempt++) {
+		if (attempt != 0)
+			v->retries++;
+		error = job_run_once(v, exec);
+		if (error != 0) {
+			threads_reset(v);
+			power_cycle(v);
+		}
+	}
+	if (error != 0)
+		v->lost_jobs++;
+	else
+		v->done_jobs++;
+	if (v->done_jobs <= 8 || (v->done_jobs + v->lost_jobs) % 100 == 0)
+		dev_info(&v->pdev->dev, "vc4: %u jobs done, %u lost, %u retries, %u restarts of a halted thread, status 0x%x\n",
+		    v->done_jobs, v->lost_jobs, v->retries, v->kicks, v->cs_seen);
 	return error;
 }
