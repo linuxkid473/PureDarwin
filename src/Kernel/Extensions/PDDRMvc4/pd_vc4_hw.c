@@ -62,6 +62,8 @@
 #define TAG_GET_FIRMWARE	0x00000001
 #define TAG_GET_VC_MEMORY	0x00010006
 #define TAG_SET_DOMAIN_STATE	0x00038030
+#define TAG_SET_CURSOR_INFO	0x00008010
+#define TAG_SET_CURSOR_STATE	0x00008011
 #define CLOCK_V3D		5
 #define DOMAIN_V3D		11	// as this tag numbers the domains, from 1
 
@@ -216,6 +218,46 @@ power_on(struct pd_vc4_dev *v)
 	return 0;
 }
 
+// The cursor is the firmware's (property tags 0x8010 set cursor info, 0x8011 set cursor state); both answer 0 when
+// the request was taken. Called with mbox_lock held.
+static int
+cursor_tag(struct pd_vc4_dev *v, u32 tag, u32 *val, unsigned int n)
+{
+	int error = mbox_tag(v, v->mbox, v->mbox_buf, v->mbox_bus, tag, val, n);
+
+	return error != 0 ? error : (val[0] == 0 ? 0 : -EINVAL);
+}
+
+// 64 x 64 words, filled by the caller
+u32 *
+pd_vc4_cursor_buffer(struct pd_vc4_dev *v)
+{
+	uint64_t phys = 0;
+
+	if (v->cursor_pixels == NULL) {
+		v->cursor_pixels = pdos_malloc_contig_wc(64 * 64 * 4, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
+		v->cursor_bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+	}
+	return v->cursor_pixels;
+}
+
+int
+pd_vc4_cursor_image(struct pd_vc4_dev *v, u32 width, u32 height, u32 hot_x, u32 hot_y)
+{
+	u32 val[6] = { width, height, 0, v->cursor_bus, hot_x, hot_y };
+
+	pd_vc4_dcache_flush(v->cursor_pixels, 64 * 64 * 4);
+	return cursor_tag(v, TAG_SET_CURSOR_INFO, val, 6);
+}
+
+int
+pd_vc4_cursor_state(struct pd_vc4_dev *v, u32 visible, u32 x, u32 y)
+{
+	u32 val[4] = { visible, x, y, 1 };	// 1: x and y are in framebuffer pixels
+
+	return cursor_tag(v, TAG_SET_CURSOR_STATE, val, 4);
+}
+
 // a hung binner or renderer survives the thread reset bits, so the block is switched off and on again
 static void
 power_cycle(struct pd_vc4_dev *v)
@@ -223,11 +265,13 @@ power_cycle(struct pd_vc4_dev *v)
 	u32 val[2];
 	int error = 0;
 
+	mutex_lock(&v->mbox_lock);
 	for (u32 on = 0; on <= 1 && error == 0; on++) {
 		val[0] = DOMAIN_V3D;
 		val[1] = on;
 		error = mbox_tag(v, v->mbox, v->mbox_buf, v->mbox_bus, TAG_SET_DOMAIN_STATE, val, 2);
 	}
+	mutex_unlock(&v->mbox_lock);
 	if (error != 0 || !v3d_answers(v))
 		dev_err(&v->pdev->dev, "vc4: power cycle failed: %d\n", error);
 	v3d_wr(v, V3D_INTDIS, INT_ALL);

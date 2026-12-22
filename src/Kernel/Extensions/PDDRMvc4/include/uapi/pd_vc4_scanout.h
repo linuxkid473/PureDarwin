@@ -14,4 +14,21 @@ struct drm_vc4_pd_scanout {
 
 #define DRM_IOCTL_VC4_PD_SCANOUT	DRM_IOR(DRM_COMMAND_BASE + DRM_VC4_PD_SCANOUT, struct drm_vc4_pd_scanout)
 
+// The firmware's cursor plane: up to 64x64 premultiplied ARGB, shown by the display hardware over the screen
+#define DRM_VC4_PD_CURSOR	0x10
+
+#define VC4_PD_CURSOR_IMAGE	1	// pixels (width * height words), width, height, hot_x, hot_y are set
+#define VC4_PD_CURSOR_STATE	2	// visible, x, y (where the hot spot goes, in screen pixels) are set
+
+struct drm_vc4_pd_cursor {
+	__u32 flags;
+	__u32 width, height;
+	__u32 hot_x, hot_y;
+	__u32 visible;
+	__u32 x, y;
+	__u64 pixels;
+};
+
+#define DRM_IOCTL_VC4_PD_CURSOR	DRM_IOW(DRM_COMMAND_BASE + DRM_VC4_PD_CURSOR, struct drm_vc4_pd_cursor)
+
 #endif

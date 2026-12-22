@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/err.h>
 #include <linux/dma-fence.h>
+#include <linux/uaccess.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_syncobj.h>
@@ -364,6 +365,42 @@ get_scanout(struct drm_device *drm, void *data, struct drm_file *file)
 	return error;
 }
 
+// the cursor belongs to the first client that sets one until it closes, the compositor
+static int
+set_cursor(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_pd_cursor *args = data;
+	struct pd_vc4_dev *v = to_pd_vc4(drm);
+	int error = 0;
+	u32 *pixels;
+
+	if (args->flags & ~(u32)(VC4_PD_CURSOR_IMAGE | VC4_PD_CURSOR_STATE))
+		return -EINVAL;
+	if ((args->flags & VC4_PD_CURSOR_IMAGE) && (args->width == 0 || args->width > 64 || args->height == 0 ||
+	    args->height > 64 || args->hot_x >= args->width || args->hot_y >= args->height))
+		return -EINVAL;
+	mutex_lock(&v->mbox_lock);
+	if (v->cursor_owner != NULL && v->cursor_owner != file) {
+		error = -EBUSY;
+		goto out;
+	}
+	v->cursor_owner = file;
+	if (args->flags & VC4_PD_CURSOR_IMAGE) {
+		pixels = pd_vc4_cursor_buffer(v);
+		if (pixels == NULL)
+			error = -ENOMEM;
+		else if (copy_from_user(pixels, u64_to_user_ptr(args->pixels), args->width * args->height * 4))
+			error = -EFAULT;
+		else
+			error = pd_vc4_cursor_image(v, args->width, args->height, args->hot_x, args->hot_y);
+	}
+	if (error == 0 && (args->flags & VC4_PD_CURSOR_STATE))
+		error = pd_vc4_cursor_state(v, args->visible != 0, args->x, args->y);
+out:
+	mutex_unlock(&v->mbox_lock);
+	return error;
+}
+
 static void
 pd_vc4_postclose(struct drm_device *drm, struct drm_file *file)
 {
@@ -373,10 +410,18 @@ pd_vc4_postclose(struct drm_device *drm, struct drm_file *file)
 	if (v->screen_owner == file)
 		v->screen_owner = NULL;
 	mutex_unlock(&v->bo_lock);
+
+	mutex_lock(&v->mbox_lock);
+	if (v->cursor_owner == file) {
+		pd_vc4_cursor_state(v, 0, 0, 0);
+		v->cursor_owner = NULL;
+	}
+	mutex_unlock(&v->mbox_lock);
 }
 
 static const struct drm_ioctl_desc pd_vc4_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(VC4_PD_SCANOUT, get_scanout, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_PD_CURSOR, set_cursor, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_SUBMIT_CL, submit_cl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_WAIT_SEQNO, wait_seqno, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_WAIT_BO, wait_bo, DRM_RENDER_ALLOW),
@@ -416,6 +461,7 @@ pd_vc4_probe(struct platform_device *pdev)
 	v->pdev = pdev;
 	mutex_init(&v->job_lock);
 	mutex_init(&v->bo_lock);
+	mutex_init(&v->mbox_lock);
 	platform_set_drvdata(pdev, v);
 	v->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(v->regs))

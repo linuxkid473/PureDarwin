@@ -41,6 +41,11 @@ struct pd_vc4_dev {
 	void __iomem *mbox;
 	volatile u32 *mbox_buf;
 	u32 mbox_bus;
+	struct mutex mbox_lock;		// the message buffer above
+
+	struct drm_file *cursor_owner;	// under mbox_lock
+	u32 *cursor_pixels;		// 64 x 64, what the firmware reads the image from
+	u32 cursor_bus;
 
 	void *overflow;
 	u32 overflow_bus;
@@ -91,6 +96,9 @@ void pd_vc4_mmap_register(void);
 
 // pd_vc4_hw.c
 int pd_vc4_hw_init(struct pd_vc4_dev *v);
+u32 *pd_vc4_cursor_buffer(struct pd_vc4_dev *v);
+int pd_vc4_cursor_image(struct pd_vc4_dev *v, u32 width, u32 height, u32 hot_x, u32 hot_y);
+int pd_vc4_cursor_state(struct pd_vc4_dev *v, u32 visible, u32 x, u32 y);
 int pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec);
 
 #endif

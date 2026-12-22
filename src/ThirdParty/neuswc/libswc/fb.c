@@ -171,12 +171,88 @@ failure:
 static bool fb_cursor_failed, fb_cursor_has_image;
 static uint32_t fb_cursor_pixels[FB_CURSOR_MAX * FB_CURSOR_MAX];
 
+// The Raspberry Pi's firmware cursor through PDDRMvc4 (pd_vc4_scanout.h, DRM_VC4_PD_CURSOR), used with
+// compositing straight into the screen. ARGON_HW_CURSOR=0 keeps the cursor in software.
+struct vc4_cursor {
+	uint32_t flags, width, height, hot_x, hot_y, visible, x, y;
+	uint64_t pixels;
+};
+static int vc4_cursor_fd = -2;          // -2 not tried, -1 not this GPU
+static int32_t vc4_hot_x, vc4_hot_y, vc4_x, vc4_y;
+
+static bool
+vc4_cursor_call(struct vc4_cursor *c)
+{
+	return ioctl(vc4_cursor_fd, _IOW('d', 0x40 + 0x10, struct vc4_cursor), c) == 0;
+}
+
+static bool
+vc4_cursor_open(void)
+{
+	if (vc4_cursor_fd == -2) {
+		const char *device = getenv("ARGON_GPU"), *off = getenv("ARGON_HW_CURSOR");
+		struct vc4_cursor hide = { .flags = 2 };
+
+		vc4_cursor_fd = -1;
+		if (getenv("ARGON_GFX_DIRECT") && (!off || strcmp(off, "0") != 0) && device &&
+		    strncmp(device, "/dev/dri/", 9) == 0) {
+			vc4_cursor_fd = open(device, O_RDWR | O_CLOEXEC);
+			// another driver, or a firmware without cursor tags: fails here
+			if (vc4_cursor_fd >= 0 && !vc4_cursor_call(&hide)) {
+				fprintf(stderr, "neuswc: no firmware cursor on %s (%s)\n", device, strerror(errno));
+				close(vc4_cursor_fd);
+				vc4_cursor_fd = -1;
+			} else if (vc4_cursor_fd >= 0) {
+				fprintf(stderr, "neuswc: using the firmware's hardware cursor\n");
+			}
+		}
+	}
+	return vc4_cursor_fd >= 0;
+}
+
+static bool
+vc4_cursor_image(const uint32_t *pixels, uint32_t width, uint32_t height)
+{
+	struct vc4_cursor c = { .flags = pixels ? 3 : 2 };
+
+	if (pixels) {
+		c.width = width;
+		c.height = height;
+		c.hot_x = vc4_hot_x > 0 && vc4_hot_x < (int32_t)width ? (uint32_t)vc4_hot_x : 0;
+		c.hot_y = vc4_hot_y > 0 && vc4_hot_y < (int32_t)height ? (uint32_t)vc4_hot_y : 0;
+		c.pixels = (uint64_t)(uintptr_t)pixels;
+		c.visible = 1;
+		c.x = vc4_x > 0 ? (uint32_t)vc4_x : 0;
+		c.y = vc4_y > 0 ? (uint32_t)vc4_y : 0;
+	}
+	return vc4_cursor_call(&c);
+}
+
+static bool
+vc4_cursor_move(int32_t x, int32_t y)
+{
+	struct vc4_cursor c = { .flags = 2, .visible = 1 };
+
+	vc4_x = x;
+	vc4_y = y;
+	c.x = x > 0 ? (uint32_t)x : 0;
+	c.y = y > 0 ? (uint32_t)y : 0;
+	return vc4_cursor_call(&c);
+}
+
+static bool
+cursor_image(const uint32_t *pixels, uint32_t width, uint32_t height)
+{
+	return vc4_cursor_open() ? vc4_cursor_image(pixels, width, height)
+	                         : framebuffer_cursor_image(pixels, width, height);
+}
+
 static void
 fb_cursor_give_up(void)
 {
 	fprintf(stderr, "neuswc: presenter hardware cursor unavailable; using software cursor\n");
 	if (fb_cursor_has_image)
-		(void)framebuffer_cursor_image(NULL, 0, 0);
+		(void)cursor_image(NULL, 0, 0);
 	fb_cursor_failed = true;
 	fb_cursor_has_image = false;
 }
@@ -191,8 +267,8 @@ bool
 fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
                        int32_t hotspot_y)
 {
-	(void)hotspot_x;
-	(void)hotspot_y;
+	vc4_hot_x = hotspot_x;
+	vc4_hot_y = hotspot_y;
 	if (fb_cursor_failed)
 		return false;
 	// the presenter shows it on the first display only, the others draw it themselves
@@ -201,7 +277,7 @@ fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
 		return false;
 	}
 	if (!buffer) {
-		if (fb_cursor_has_image && !framebuffer_cursor_image(NULL, 0, 0)) {
+		if (fb_cursor_has_image && !cursor_image(NULL, 0, 0)) {
 			fb_cursor_give_up();
 			return false;
 		}
@@ -213,14 +289,14 @@ fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
 	    buffer->height > FB_CURSOR_MAX || buffer->pitch < buffer->width * 4 ||
 	    !wld_map(buffer)) {
 		if (fb_cursor_has_image)
-			(void)framebuffer_cursor_image(NULL, 0, 0);
+			(void)cursor_image(NULL, 0, 0);
 		fb_cursor_has_image = false;
 		return false;
 	}
 	if (!buffer->map) {
 		wld_unmap(buffer);
 		if (fb_cursor_has_image)
-			(void)framebuffer_cursor_image(NULL, 0, 0);
+			(void)cursor_image(NULL, 0, 0);
 		fb_cursor_has_image = false;
 		return false;
 	}
@@ -229,7 +305,7 @@ fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
 		       (uint8_t *)buffer->map + (size_t)y * buffer->pitch,
 		       (size_t)buffer->width * 4);
 	wld_unmap(buffer);
-	if (!framebuffer_cursor_image(fb_cursor_pixels, buffer->width, buffer->height)) {
+	if (!cursor_image(fb_cursor_pixels, buffer->width, buffer->height)) {
 		fb_cursor_give_up();
 		return false;
 	}
@@ -241,8 +317,14 @@ void
 fb_move_hardware_cursor(int32_t x, int32_t y, int32_t hotspot_x,
                         int32_t hotspot_y)
 {
-	(void)hotspot_x;
-	(void)hotspot_y;
+	// the firmware places the hot spot, the presenter the image's corner
+	if (vc4_cursor_fd >= 0) {
+		vc4_x = x + hotspot_x;
+		vc4_y = y + hotspot_y;
+		if (fb_hardware_cursor_active() && !vc4_cursor_move(vc4_x, vc4_y))
+			fb_cursor_give_up();
+		return;
+	}
 	if (fb_hardware_cursor_active() && !framebuffer_cursor_move(x, y))
 		fb_cursor_give_up();
 }
