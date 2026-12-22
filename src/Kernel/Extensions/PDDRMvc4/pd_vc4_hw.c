@@ -2,8 +2,8 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
 //
 // Registers: VideoCore IV 3D Architecture Reference Guide (VideoCoreIV-AG100-R), section 10.
-// Firmware: the Raspberry Pi firmware wiki, "Mailbox property interface". Tag 0x30012 (enable QPU) is not on that
-// page; it is the one Broadcom's BSD-licensed hello_fft mailbox.c sends before running GPU programs.
+// Firmware: the Raspberry Pi firmware wiki, "Mailbox property interface". Tags 0x30012 (enable QPU, the one
+// Broadcom's BSD-licensed hello_fft mailbox.c sends) and 0x38030 (set power domain state) are not on that page.
 
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -59,6 +59,9 @@
 #define TAG_SET_CLOCK_STATE	0x00038001
 #define TAG_SET_CLOCK_RATE	0x00038002
 #define TAG_ENABLE_QPU		0x00030012
+#define TAG_GET_FIRMWARE	0x00000001
+#define TAG_GET_VC_MEMORY	0x00010006
+#define TAG_SET_DOMAIN_STATE	0x00038030
 #define CLOCK_V3D		5
 
 #define JOB_TIMEOUT_MS		2000
@@ -125,52 +128,100 @@ mbox_tag(struct pd_vc4_dev *v, void __iomem *mbox, volatile u32 *m, u32 bus, u32
 	return 0;
 }
 
-static int
-power_on(struct pd_vc4_dev *v)
-{
-	struct device *dev = &v->pdev->dev;
-	void __iomem *mbox;
-	volatile u32 *m;
-	uint64_t phys = 0;
-	u32 val[3], rate = 0, bus;
-	int error;
+struct mbox {
+	void __iomem *regs;
+	volatile u32 *buf;
+	u32 bus;
+};
 
-	mbox = ioremap(MBOX_PHYS, 0x40);
-	if (mbox == NULL)
-		return -ENOMEM;
-	m = pdos_malloc_contig_wc(PAGE_SIZE, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
-	if (m == NULL) {
-		iounmap(mbox);
-		return -ENOMEM;
-	}
-	bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+static bool
+v3d_answers(struct pd_vc4_dev *v)
+{
+	return (v3d_rd(v, V3D_IDENT0) & 0xffffffu) == IDENT0_V3D;
+}
+
+// one tag with its result logged, so that a photo of dmesg says what the firmware did with each
+static int
+mbox_log(struct pd_vc4_dev *v, struct mbox *mb, const char *what, u32 tag, u32 *val, unsigned int n)
+{
+	int error = mbox_tag(v, mb->regs, mb->buf, mb->bus, tag, val, n);
+
+	dev_info(&v->pdev->dev, "vc4: %s: 0x%x 0x%x error %d, IDENT0 0x%08x\n", what, val[0], n > 1 ? val[1] : 0,
+	    error, v3d_rd(v, V3D_IDENT0));
+	return error;
+}
+
+// Which request switches the V3D on differs between firmwares, so each is tried until the block answers.
+static void
+power_sequence(struct pd_vc4_dev *v, struct mbox *mb)
+{
+	static const u32 domains[] = { 11, 10 };	// V3D as this tag numbers it, from 1, and from 0
+	u32 val[3], rate = 0;
+
+	val[0] = 0;
+	mbox_log(v, mb, "firmware revision", TAG_GET_FIRMWARE, val, 1);
+	val[0] = val[1] = 0;
+	mbox_log(v, mb, "VideoCore memory base, size", TAG_GET_VC_MEMORY, val, 2);
 
 	val[0] = CLOCK_V3D;
 	val[1] = 0;
-	error = mbox_tag(v, mbox, m, bus, TAG_GET_MAX_CLOCK_RATE, val, 2);
-	if (error == 0)
+	if (mbox_tag(v, mb->regs, mb->buf, mb->bus, TAG_GET_MAX_CLOCK_RATE, val, 2) == 0)
 		rate = val[1];
 	if (rate != 0) {
 		val[0] = CLOCK_V3D;
 		val[1] = rate;
 		val[2] = 0;
-		error = mbox_tag(v, mbox, m, bus, TAG_SET_CLOCK_RATE, val, 3);
-		dev_info(dev, "vc4: V3D clock %u Hz (max %u, error %d)\n", val[1], rate, error);
+		mbox_log(v, mb, "clock rate", TAG_SET_CLOCK_RATE, val, 3);
 	}
 	val[0] = CLOCK_V3D;
 	val[1] = 1;
-	error = mbox_tag(v, mbox, m, bus, TAG_SET_CLOCK_STATE, val, 2);
-	dev_info(dev, "vc4: V3D clock state 0x%x (error %d)\n", val[1], error);
+	mbox_log(v, mb, "clock on", TAG_SET_CLOCK_STATE, val, 2);
 
 	val[0] = 1;
-	error = mbox_tag(v, mbox, m, bus, TAG_ENABLE_QPU, val, 1);
-	dev_info(dev, "vc4: enable QPU: 0x%x (error %d)\n", val[0], error);
+	mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
+	if (v3d_answers(v))
+		return;
 
-	// after a timeout the firmware still owns the buffer, so leak it
-	if (error != -ETIMEDOUT)
-		pdos_free_contig((void *)m, PAGE_SIZE);
-	iounmap(mbox);
-	return error;
+	for (unsigned int i = 0; i < ARRAY_SIZE(domains); i++) {
+		val[0] = domains[i];
+		val[1] = 1;
+		mbox_log(v, mb, "power domain on", TAG_SET_DOMAIN_STATE, val, 2);
+		if (v3d_answers(v))
+			return;
+		val[0] = 1;
+		mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
+		if (v3d_answers(v))
+			return;
+	}
+
+	// a firmware that believes the QPUs are already on refuses until they have been turned off
+	val[0] = 0;
+	mbox_log(v, mb, "disable QPU", TAG_ENABLE_QPU, val, 1);
+	val[0] = 1;
+	mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
+}
+
+static int
+power_on(struct pd_vc4_dev *v)
+{
+	struct mbox mb;
+	uint64_t phys = 0;
+
+	mb.regs = ioremap(MBOX_PHYS, 0x40);
+	if (mb.regs == NULL)
+		return -ENOMEM;
+	mb.buf = pdos_malloc_contig_wc(PAGE_SIZE, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
+	if (mb.buf == NULL) {
+		iounmap(mb.regs);
+		return -ENOMEM;
+	}
+	mb.bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+
+	power_sequence(v, &mb);
+
+	// the page is kept: after a timeout the firmware still owns it
+	iounmap(mb.regs);
+	return 0;
 }
 
 static void
@@ -188,7 +239,7 @@ pd_vc4_hw_init(struct pd_vc4_dev *v)
 	int error;
 
 	if ((error = power_on(v)) != 0)
-		dev_warn(dev, "vc4: firmware power-on failed: %d\n", error);
+		dev_warn(dev, "vc4: cannot reach the firmware: %d\n", error);
 
 	v->ident0 = v3d_rd(v, V3D_IDENT0);
 	if ((v->ident0 & 0xffffffu) != IDENT0_V3D) {
