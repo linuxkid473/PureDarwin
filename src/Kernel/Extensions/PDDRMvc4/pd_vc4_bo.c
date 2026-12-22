@@ -117,8 +117,10 @@ pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 	bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
 	bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
 	bo->mappable = mappable;
-	if (zero)
+	if (zero) {
 		memset(bo->base.vaddr, 0, size);
+		pd_vc4_dcache_flush(bo->base.vaddr, size);
+	}
 	INIT_LIST_HEAD(&bo->unref_head);
 	bo->base.base.funcs = &pd_vc4_bo_funcs;
 	drm_gem_private_object_init(&v->drm, &bo->base.base, size);

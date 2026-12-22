@@ -86,6 +86,7 @@ create_shader_bo(struct drm_device *drm, void *data, struct drm_file *file)
 		error = -EINVAL;
 		goto fail;
 	}
+	pd_vc4_dcache_flush(bo->base.vaddr, bo->base.base.size);
 	return handle_new(file, bo, &args->handle);
 fail:
 	drm_gem_object_put(&bo->base.base);
@@ -245,6 +246,20 @@ job_put_bos(struct vc4_exec_info *exec)
 	kfree(exec->bo);
 }
 
+// The V3D does not snoop the CPU caches, and the mappings asked for as write-combined cannot be relied on to stay out
+// of them. Everything a job touches is cleaned to memory before it runs, and dropped from the caches after it, so that
+// neither side reads the other's old bytes. Jobs run inside this ioctl, so nobody is using the buffers meanwhile.
+static void
+job_flush_bos(struct vc4_exec_info *exec)
+{
+	struct drm_vc4_bo *bo;
+
+	list_for_each_entry(bo, &exec->unref_list, unref_head)
+		pd_vc4_dcache_flush(bo->base.vaddr, bo->base.base.size);
+	for (u32 i = 0; i < exec->bo_count; i++)
+		pd_vc4_dcache_flush(exec->bo[i]->vaddr, exec->bo[i]->base.size);
+}
+
 static int
 submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
 {
@@ -270,8 +285,11 @@ submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
 		error = vc4_cl_validate(drm, &exec);
 		if (error > 0)		// copy_from_user's count of bytes it left
 			error = -EFAULT;
-		if (error == 0)
+		if (error == 0) {
+			job_flush_bos(&exec);
 			error = pd_vc4_hw_run(v, &exec);
+			job_flush_bos(&exec);
+		}
 	}
 	job_put_bos(&exec);
 	if (error == 0)
