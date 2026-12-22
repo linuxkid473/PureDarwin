@@ -854,6 +854,25 @@ EOF
     echo "== cores: $(sysctl -n hw.ncpu)"
     EOF
     chmod +x $out/usr/bin/gpuinfo
+    # crashreporterd dies at startup on the pi (EXC_GUARD on a mach port) and KeepAlive brings it back every
+    # few seconds: this job, which replaces its own, never runs
+    mkdir -p $out/System/Library/LaunchDaemons
+    cat > $out/System/Library/LaunchDaemons/org.puredarwin.crashreporterd.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.puredarwin.crashreporterd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/crashreporterd</string>
+	</array>
+	<key>Disabled</key>
+	<true/>
+</dict>
+</plist>
+EOF
     # xnu makes its swap files here, as it needs them
     mkdir -p $out/System/Volumes/VM
     # the pi boots to the text console, the desktop starts when asked for
