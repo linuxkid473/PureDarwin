@@ -1,0 +1,56 @@
+// pd_vc4.h - the driver's own declarations
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
+
+#ifndef PD_VC4_H
+#define PD_VC4_H
+
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <drm/drm_file.h>
+
+#include "vc4_drv.h"
+
+// SDRAM as the VideoCore's masters see it, past its own L2 (BCM2835 peripherals manual, 1.2.4)
+#define PD_VC4_BUS_UNCACHED	0xc0000000u
+// contiguous memory has to stay below the peripherals; this is used as a mask, so all ones
+#define PD_VC4_MAXADDR		0x3fffffffull
+
+// binner overflow memory, handed out a block at a time
+#define PD_VC4_OVERFLOW_BLOCK	(512 * 1024)
+#define PD_VC4_OVERFLOW_BLOCKS	16
+
+struct pd_vc4_dev {
+	struct drm_device drm;		// first: devm_drm_dev_alloc
+	struct platform_device *pdev;
+	void __iomem *regs;
+	u32 ident0, ident1, ident2;
+
+	struct mutex job_lock;
+	u64 seqno;
+	unsigned int failed_jobs;
+
+	void *overflow;
+	u32 overflow_bus;
+
+	struct mutex bo_lock;
+	struct list_head bo_cache;
+	size_t bo_cache_bytes;
+};
+
+static inline struct pd_vc4_dev *
+to_pd_vc4(struct drm_device *drm)
+{
+	return container_of(drm, struct pd_vc4_dev, drm);
+}
+
+// pd_vc4_bo.c
+struct drm_vc4_bo *pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable);
+int pd_vc4_bo_map_offset(struct drm_vc4_bo *bo);
+void pd_vc4_mmap_register(void);
+
+// pd_vc4_hw.c
+int pd_vc4_hw_init(struct pd_vc4_dev *v);
+int pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec);
+
+#endif

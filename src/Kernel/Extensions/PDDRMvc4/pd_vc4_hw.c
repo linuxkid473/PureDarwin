@@ -1,0 +1,296 @@
+// pd_vc4_hw.c - powering the V3D through the firmware, and running a job on its two control list threads
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
+//
+// Registers: VideoCore IV 3D Architecture Reference Guide (VideoCoreIV-AG100-R), section 10.
+// Firmware: the Raspberry Pi firmware wiki, "Mailbox property interface". Tag 0x30012 (enable QPU) is not on that
+// page; it is the one Broadcom's BSD-licensed hello_fft mailbox.c sends before running GPU programs.
+
+#include <linux/delay.h>
+#include <linux/ktime.h>
+
+#include "pd_vc4.h"
+#include "pd_fbsd_os.h"
+
+#define V3D_IDENT0	0x000
+#define V3D_IDENT1	0x004
+#define V3D_IDENT2	0x008
+#define V3D_L2CACTL	0x020
+#define  L2CACTL_ENABLE		(1u << 0)
+#define  L2CACTL_CLEAR		(1u << 2)
+#define V3D_SLCACTL	0x024
+#define  SLCACTL_ALL		0x0f0f0f0fu
+#define V3D_INTCTL	0x030
+#define V3D_INTDIS	0x038
+#define  INT_FRDONE		(1u << 0)
+#define  INT_FLDONE		(1u << 1)
+#define  INT_OUTOMEM		(1u << 2)
+#define  INT_ALL		0xfu
+#define V3D_CT0CS	0x100
+#define V3D_CT1CS	0x104
+#define  CTCS_ERR		(1u << 3)
+#define  CTCS_RESET		(1u << 15)
+#define V3D_CT0EA	0x108
+#define V3D_CT1EA	0x10c
+#define V3D_CT0CA	0x110
+#define V3D_CT1CA	0x114
+#define V3D_PCS		0x130
+#define V3D_BFC		0x134
+#define V3D_RFC		0x138
+#define V3D_BPCA	0x300
+#define V3D_BPCS	0x304
+#define V3D_BPOA	0x308
+#define V3D_BPOS	0x30c
+#define V3D_DBGE	0xf00
+#define V3D_ERRSTAT	0xf20
+
+// IDENT0 bits 23:0 read "V3D"
+#define IDENT0_V3D	0x443356u
+
+#define MBOX_PHYS	0x3f00b880u
+#define MBOX_READ	0x00
+#define MBOX_PEEK	0x10
+#define MBOX_STATUS	0x18
+#define MBOX_WRITE	0x20
+#define  MBOX_FULL		0x80000000u
+#define  MBOX_EMPTY		0x40000000u
+#define MBOX_CHANNEL_PROPERTY	8
+
+#define TAG_GET_MAX_CLOCK_RATE	0x00030004
+#define TAG_SET_CLOCK_STATE	0x00038001
+#define TAG_SET_CLOCK_RATE	0x00038002
+#define TAG_ENABLE_QPU		0x00030012
+#define CLOCK_V3D		5
+
+#define JOB_TIMEOUT_MS		2000
+
+static inline u32
+v3d_rd(struct pd_vc4_dev *v, u32 reg)
+{
+	return readl(v->regs + reg);
+}
+
+static inline void
+v3d_wr(struct pd_vc4_dev *v, u32 reg, u32 value)
+{
+	writel(value, v->regs + reg);
+}
+
+static inline void
+dsb_sy(void)
+{
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
+// One property tag with up to three words of value. PDBcm2835SD and PDDwcOtg use the same mailbox without a common
+// lock, so the answer is watched for in the buffer itself and a reply is only taken off the FIFO if it is ours.
+static int
+mbox_tag(struct pd_vc4_dev *v, void __iomem *mbox, volatile u32 *m, u32 bus, u32 tag, u32 *val, unsigned int n)
+{
+	const u32 msg = (bus & ~0xfu) | MBOX_CHANNEL_PROPERTY;
+	unsigned int i;
+
+	m[0] = (6 + n) * 4;
+	m[1] = 0;
+	m[2] = tag;
+	m[3] = n * 4;
+	m[4] = 0;
+	for (i = 0; i < n; i++)
+		m[5 + i] = val[i];
+	m[5 + n] = 0;
+	dsb_sy();
+
+	for (i = 0; (readl(mbox + MBOX_STATUS) & MBOX_FULL) != 0; i++) {
+		if (i >= 1000)
+			return -EBUSY;
+		udelay(100);
+	}
+	writel(msg, mbox + MBOX_WRITE);
+	for (i = 0; m[1] == 0; i++) {
+		if (i >= 30000)		// powering blocks up takes the firmware hundreds of ms
+			return -ETIMEDOUT;
+		udelay(100);
+	}
+	for (i = 0; i < 100; i++) {
+		if ((readl(mbox + MBOX_STATUS) & MBOX_EMPTY) == 0 && readl(mbox + MBOX_PEEK) == msg) {
+			(void)readl(mbox + MBOX_READ);
+			break;
+		}
+		udelay(10);
+	}
+	dsb_sy();
+	if (m[1] != 0x80000000u || (m[4] & 0x80000000u) == 0)
+		return -EIO;
+	for (i = 0; i < n; i++)
+		val[i] = m[5 + i];
+	return 0;
+}
+
+static int
+power_on(struct pd_vc4_dev *v)
+{
+	struct device *dev = &v->pdev->dev;
+	void __iomem *mbox;
+	volatile u32 *m;
+	uint64_t phys = 0;
+	u32 val[3], rate = 0, bus;
+	int error;
+
+	mbox = ioremap(MBOX_PHYS, 0x40);
+	if (mbox == NULL)
+		return -ENOMEM;
+	m = pdos_malloc_contig_wc(PAGE_SIZE, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
+	if (m == NULL) {
+		iounmap(mbox);
+		return -ENOMEM;
+	}
+	bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+
+	val[0] = CLOCK_V3D;
+	val[1] = 0;
+	error = mbox_tag(v, mbox, m, bus, TAG_GET_MAX_CLOCK_RATE, val, 2);
+	if (error == 0)
+		rate = val[1];
+	if (rate != 0) {
+		val[0] = CLOCK_V3D;
+		val[1] = rate;
+		val[2] = 0;
+		error = mbox_tag(v, mbox, m, bus, TAG_SET_CLOCK_RATE, val, 3);
+		dev_info(dev, "vc4: V3D clock %u Hz (max %u, error %d)\n", val[1], rate, error);
+	}
+	val[0] = CLOCK_V3D;
+	val[1] = 1;
+	error = mbox_tag(v, mbox, m, bus, TAG_SET_CLOCK_STATE, val, 2);
+	dev_info(dev, "vc4: V3D clock state 0x%x (error %d)\n", val[1], error);
+
+	val[0] = 1;
+	error = mbox_tag(v, mbox, m, bus, TAG_ENABLE_QPU, val, 1);
+	dev_info(dev, "vc4: enable QPU: 0x%x (error %d)\n", val[0], error);
+
+	// after a timeout the firmware still owns the buffer, so leak it
+	if (error != -ETIMEDOUT)
+		pdos_free_contig((void *)m, PAGE_SIZE);
+	iounmap(mbox);
+	return error;
+}
+
+static void
+threads_reset(struct pd_vc4_dev *v)
+{
+	v3d_wr(v, V3D_CT0CS, CTCS_RESET);
+	v3d_wr(v, V3D_CT1CS, CTCS_RESET);
+}
+
+int
+pd_vc4_hw_init(struct pd_vc4_dev *v)
+{
+	struct device *dev = &v->pdev->dev;
+	uint64_t phys = 0;
+	int error;
+
+	if ((error = power_on(v)) != 0)
+		dev_warn(dev, "vc4: firmware power-on failed: %d\n", error);
+
+	v->ident0 = v3d_rd(v, V3D_IDENT0);
+	if ((v->ident0 & 0xffffffu) != IDENT0_V3D) {
+		dev_err(dev, "vc4: no V3D answers, IDENT0 reads 0x%08x\n", v->ident0);
+		return -ENODEV;
+	}
+	v->ident1 = v3d_rd(v, V3D_IDENT1);
+	v->ident2 = v3d_rd(v, V3D_IDENT2);
+	dev_info(dev, "vc4: V3D ident 0x%08x 0x%08x 0x%08x\n", v->ident0, v->ident1, v->ident2);
+
+	v->overflow = pdos_malloc_contig_wc(PD_VC4_OVERFLOW_BLOCK * PD_VC4_OVERFLOW_BLOCKS, PAGE_SIZE,
+	    PD_VC4_MAXADDR, &phys);
+	if (v->overflow == NULL)
+		return -ENOMEM;
+	v->overflow_bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+
+	v3d_wr(v, V3D_INTDIS, INT_ALL);		// jobs are polled
+	v3d_wr(v, V3D_INTCTL, INT_ALL);
+	threads_reset(v);
+	return 0;
+}
+
+static void
+job_dump(struct pd_vc4_dev *v, const char *what)
+{
+	// enough to tell what went wrong from a photo of the screen, not so often that it scrolls away
+	if (v->failed_jobs++ >= 4)
+		return;
+	dev_err(&v->pdev->dev, "vc4: %s: ct0 cs 0x%x ca 0x%x ea 0x%x, ct1 cs 0x%x ca 0x%x ea 0x%x\n", what,
+	    v3d_rd(v, V3D_CT0CS), v3d_rd(v, V3D_CT0CA), v3d_rd(v, V3D_CT0EA),
+	    v3d_rd(v, V3D_CT1CS), v3d_rd(v, V3D_CT1CA), v3d_rd(v, V3D_CT1EA));
+	dev_err(&v->pdev->dev, "vc4: pcs 0x%x bfc %u rfc %u int 0x%x bpca 0x%x bpcs 0x%x errstat 0x%x dbge 0x%x\n",
+	    v3d_rd(v, V3D_PCS), v3d_rd(v, V3D_BFC), v3d_rd(v, V3D_RFC), v3d_rd(v, V3D_INTCTL),
+	    v3d_rd(v, V3D_BPCA), v3d_rd(v, V3D_BPCS), v3d_rd(v, V3D_ERRSTAT), v3d_rd(v, V3D_DBGE));
+}
+
+// waits for the thread's flush/frame count to move, feeding the binner memory when it asks
+static int
+job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, unsigned int *blocks_used)
+{
+	ktime_t start = ktime_get();
+
+	for (;;) {
+		s64 us;
+
+		if ((v3d_rd(v, count_reg) & 0xff) != 0)
+			return 0;
+		if (count_reg == V3D_BFC && (v3d_rd(v, V3D_INTCTL) & INT_OUTOMEM) != 0 &&
+		    v3d_rd(v, V3D_BPOS) == 0 && *blocks_used < PD_VC4_OVERFLOW_BLOCKS) {
+			v3d_wr(v, V3D_BPOA, v->overflow_bus + *blocks_used * PD_VC4_OVERFLOW_BLOCK);
+			v3d_wr(v, V3D_BPOS, PD_VC4_OVERFLOW_BLOCK);
+			v3d_wr(v, V3D_INTCTL, INT_OUTOMEM);
+			(*blocks_used)++;
+		}
+		if ((v3d_rd(v, cs_reg) & CTCS_ERR) != 0)
+			return -EIO;
+		us = ktime_us_delta(ktime_get(), start);
+		if (us > JOB_TIMEOUT_MS * 1000)
+			return -ETIMEDOUT;
+		if (us < 200)
+			udelay(2);
+		else
+			usleep_range(50, 100);
+	}
+}
+
+// the caller holds job_lock
+int
+pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
+{
+	unsigned int blocks_used = 0;
+	int error = 0;
+
+	dsb_sy();		// the lists and buffers written through write-combining reach memory first
+	threads_reset(v);
+	v3d_wr(v, V3D_L2CACTL, L2CACTL_CLEAR | L2CACTL_ENABLE);
+	v3d_wr(v, V3D_SLCACTL, SLCACTL_ALL);
+	v3d_wr(v, V3D_BPOS, 0);
+	v3d_wr(v, V3D_INTCTL, INT_ALL);
+	v3d_wr(v, V3D_BFC, 1);		// writing 1 clears the counts
+	v3d_wr(v, V3D_RFC, 1);
+
+	if (exec->ct0ca != exec->ct0ea) {
+		v3d_wr(v, V3D_CT0CA, exec->ct0ca);
+		v3d_wr(v, V3D_CT0EA, exec->ct0ea);
+		error = job_wait(v, V3D_BFC, V3D_CT0CS, &blocks_used);
+		if (error != 0) {
+			job_dump(v, "binning failed");
+			goto reset;
+		}
+	}
+	v3d_wr(v, V3D_CT1CA, exec->ct1ca);
+	v3d_wr(v, V3D_CT1EA, exec->ct1ea);
+	error = job_wait(v, V3D_RFC, V3D_CT1CS, &blocks_used);
+	if (error != 0) {
+		job_dump(v, "rendering failed");
+		goto reset;
+	}
+	dsb_sy();
+	return 0;
+
+reset:
+	threads_reset(v);
+	return error;
+}

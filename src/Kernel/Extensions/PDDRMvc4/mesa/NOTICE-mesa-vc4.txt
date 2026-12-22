@@ -1,4 +1,4 @@
-Vendored unmodified from Mesa 26.1.6 (mesa_26.1.6.orig.tar.xz), MIT licence, Copyright Broadcom; each file
+Vendored from Mesa 26.1.6 (mesa_26.1.6.orig.tar.xz), MIT licence, Copyright Broadcom; each file
 carries its notice.
 
   vc4_drv.h vc4_gem.c vc4_packet.h vc4_render_cl.c vc4_validate.c vc4_validate_shaders.c
@@ -8,4 +8,10 @@ carries its notice.
   ../include/uapi/drm/vc4_drm.h
       include/drm-uapi/
 
-The Linux vc4 kernel driver (GPL-2.0) was not read for PDDRMvc4. None of these files is compiled yet.
+Changed for use in a real kernel, where the lists come from untrusted processes:
+  vc4_validate.c   shader handle bound is >= the buffer count; a shader handle must name a checked shader buffer
+  vc4_render_cl.c  render tiles must be below the binned tile counts
+  vc4_gem.c        fail when the job's own buffer cannot be allocated
+The host they need is in ../shim/.
+
+The Linux vc4 kernel driver (GPL-2.0) was not read for PDDRMvc4.

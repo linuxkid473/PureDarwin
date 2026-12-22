@@ -98,6 +98,10 @@ vc4_get_bcl(struct drm_device *dev, struct vc4_exec_info *exec)
 	}
 
 	exec->exec_bo = drm_gem_cma_create(dev, exec_size);
+	if (!exec->exec_bo) {
+		ret = -ENOMEM;
+		goto fail;
+	}
 #if 0
 	if (IS_ERR(exec->exec_bo)) {
 		DRM_ERROR("Couldn't allocate BO for exec\n");

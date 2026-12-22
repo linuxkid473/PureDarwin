@@ -37,12 +37,14 @@ _fbsdkpi_objects(PDDRMvc4_drm SOURCES ${core}
         KBUILD_MODNAME=\"drm\" LINUXKPI_PARAM_PREFIX=drm_
     OPTIONS ${lkpiopt})
 
-# the driver itself, see docs/pi3b/VC4-PLAN.md; the files in mesa/ are not built yet
-set(vc4src pd_vc4_drv.c)
+# the driver itself, see docs/pi3b/VC4-PLAN.md; mesa/ holds mesa's checks of the command lists and shaders
+set(vc4src pd_vc4_drv.c pd_vc4_bo.c pd_vc4_hw.c
+    mesa/vc4_gem.c mesa/vc4_validate.c mesa/vc4_render_cl.c mesa/vc4_validate_shaders.c)
 list(TRANSFORM vc4src PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 _fbsdkpi_objects(PDDRMvc4_vc4 SOURCES ${vc4src}
-    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/include/uapi" "${drmkmod}/include/uapi/drm" ${lkpiinc} ${coreinc}
-    DEFINITIONS FBSD_DRIVER=1 _XOPEN_SOURCE ${drmdefs}
+    INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/shim" "${CMAKE_CURRENT_SOURCE_DIR}/mesa"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/uapi" "${drmkmod}/include/uapi/drm" ${lkpiinc} ${coreinc}
+    DEFINITIONS FBSD_DRIVER=1 _XOPEN_SOURCE ${drmdefs} USE_VC4_SIMULATOR
         KBUILD_MODNAME=\"vc4\" LINUXKPI_PARAM_PREFIX=vc4_
     OPTIONS ${lkpiopt})
 

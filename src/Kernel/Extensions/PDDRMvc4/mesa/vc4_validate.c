@@ -781,13 +781,13 @@ validate_gl_shader_rec(struct drm_device *dev,
 	exec->shader_rec_size -= packet_size;
 
 	for (i = 0; i < shader_reloc_count; i++) {
-		if (src_handles[i] > exec->bo_count) {
+		if (src_handles[i] >= exec->bo_count) {
 			DRM_ERROR("Shader handle %d too big\n", src_handles[i]);
 			return -EINVAL;
 		}
 
 		bo[i] = exec->bo[src_handles[i]];
-		if (!bo[i])
+		if (!bo[i] || !to_vc4_bo(&bo[i]->base)->validated_shader)
 			return -EINVAL;
 	}
 	for (i = shader_reloc_count; i < nr_relocs; i++) {

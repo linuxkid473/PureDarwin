@@ -1,17 +1,346 @@
-// pd_vc4_drv.c - clean-room VideoCore IV (vc4 uapi) drm driver for the BCM2837, stage 1: matching only
+// pd_vc4_drv.c - clean-room VideoCore IV (vc4 uapi, include/uapi/drm/vc4_drm.h) drm driver for the BCM2837
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
+//
+// Render only. A submitted job is checked (mesa/, the MIT checks mesa runs for its simulator), run, and waited for
+// inside the ioctl, so no buffer is ever busy and every fence handed out has already signalled.
 
 #include <linux/module.h>
-#include <linux/platform_device.h>
 #include <linux/of.h>
-#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/dma-fence.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_ioctl.h>
+#include <drm/drm_syncobj.h>
 
-// no register is touched: the V3D block is not powered yet and reading it then is not known to be safe
+#include "pd_vc4.h"
+
+#define SUBMIT_MAX_BYTES	(8 * 1024 * 1024)
+#define SUBMIT_MAX_RECS		65536
+#define SUBMIT_MAX_BOS		4096
+#define SHADER_MAX_BYTES	(1024 * 1024)
+
+static int
+get_param(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_get_param *args = data;
+	struct pd_vc4_dev *v = to_pd_vc4(drm);
+
+	if (args->pad != 0)
+		return -EINVAL;
+	switch (args->param) {
+	case DRM_VC4_PARAM_V3D_IDENT0:	args->value = v->ident0; break;
+	case DRM_VC4_PARAM_V3D_IDENT1:	args->value = v->ident1; break;
+	case DRM_VC4_PARAM_V3D_IDENT2:	args->value = v->ident2; break;
+	case DRM_VC4_PARAM_SUPPORTS_BRANCHES:
+	case DRM_VC4_PARAM_SUPPORTS_ETC1:
+	case DRM_VC4_PARAM_SUPPORTS_THREADED_FS:
+	case DRM_VC4_PARAM_SUPPORTS_FIXED_RCL_ORDER:
+		args->value = 1;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int
+handle_new(struct drm_file *file, struct drm_vc4_bo *bo, u32 *handle)
+{
+	int error = drm_gem_handle_create(file, &bo->base.base, handle);
+
+	drm_gem_object_put(&bo->base.base);
+	return error;
+}
+
+static int
+create_bo(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_create_bo *args = data;
+	struct drm_vc4_bo *bo;
+
+	if (args->flags != 0)
+		return -EINVAL;
+	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, true);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+	return handle_new(file, bo, &args->handle);
+}
+
+static int
+create_shader_bo(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_create_shader_bo *args = data;
+	struct drm_vc4_bo *bo;
+	int error = -EFAULT;
+
+	if (args->flags != 0 || args->pad != 0 || args->size == 0 || args->size > SHADER_MAX_BYTES ||
+	    (args->size & 7) != 0)
+		return -EINVAL;
+	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, false);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+	if (copy_from_user(bo->base.vaddr, (const void __user *)(uintptr_t)args->data, args->size) != 0)
+		goto fail;
+	bo->validated_shader = vc4_validate_shader(&bo->base);
+	if (bo->validated_shader == NULL) {
+		error = -EINVAL;
+		goto fail;
+	}
+	return handle_new(file, bo, &args->handle);
+fail:
+	drm_gem_object_put(&bo->base.base);
+	return error;
+}
+
+static int
+mmap_bo(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_mmap_bo *args = data;
+	struct drm_gem_object *obj;
+	int error;
+
+	if (args->flags != 0)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (obj == NULL)
+		return -ENOENT;
+	error = pd_vc4_bo_map_offset(to_vc4_bo(obj));
+	if (error == 0)
+		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
+	drm_gem_object_put(obj);
+	return error;
+}
+
+// jobs finish inside submit_cl
+static int
+wait_seqno(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_wait_seqno *args = data;
+
+	return args->seqno > READ_ONCE(to_pd_vc4(drm)->seqno) ? -EINVAL : 0;
+}
+
+static int
+handle_exists(struct drm_file *file, u32 handle)
+{
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
+
+	if (obj == NULL)
+		return -ENOENT;
+	drm_gem_object_put(obj);
+	return 0;
+}
+
+static int
+wait_bo(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_wait_bo *args = data;
+
+	return args->pad != 0 ? -EINVAL : handle_exists(file, args->handle);
+}
+
+static int
+label_bo(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_label_bo *args = data;
+
+	return handle_exists(file, args->handle);
+}
+
+// the tiling is only remembered for whoever else gets the buffer
+static int
+set_tiling(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_set_tiling *args = data;
+	struct drm_gem_object *obj;
+
+	if (args->flags != 0)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (obj == NULL)
+		return -ENOENT;
+	to_vc4_bo(obj)->modifier = args->modifier;
+	drm_gem_object_put(obj);
+	return 0;
+}
+
+static int
+get_tiling(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_get_tiling *args = data;
+	struct drm_gem_object *obj;
+
+	if (args->flags != 0 || args->modifier != 0)
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (obj == NULL)
+		return -ENOENT;
+	args->modifier = to_vc4_bo(obj)->modifier;
+	drm_gem_object_put(obj);
+	return 0;
+}
+
+// bounds the sizes, which the checks add up in 32 bits, and keeps the tiles inside the surfaces they check
+static int
+submit_args_check(const struct drm_vc4_submit_cl *args)
+{
+	const u32 known = VC4_SUBMIT_CL_USE_CLEAR_COLOR | VC4_SUBMIT_CL_FIXED_RCL_ORDER |
+	    VC4_SUBMIT_CL_RCL_ORDER_INCREASING_X | VC4_SUBMIT_CL_RCL_ORDER_INCREASING_Y;
+	const u32 tile = (args->color_write.bits & VC4_RENDER_CONFIG_MS_MODE_4X) ? 32 : 64;
+
+	if ((args->flags & ~known) != 0 || args->pad != 0 || args->pad2 != 0 || args->perfmonid != 0)
+		return -EINVAL;
+	if (args->bin_cl_size > SUBMIT_MAX_BYTES || args->shader_rec_size > SUBMIT_MAX_BYTES ||
+	    args->uniforms_size > SUBMIT_MAX_BYTES || args->shader_rec_count > SUBMIT_MAX_RECS ||
+	    args->bo_handle_count > SUBMIT_MAX_BOS)
+		return -EINVAL;
+	if (args->width == 0 || args->height == 0 || args->width > 2048 || args->height > 2048 ||
+	    args->max_x_tile > (args->width - 1) / tile || args->max_y_tile > (args->height - 1) / tile)
+		return -EINVAL;
+	return 0;
+}
+
+static int
+job_lookup_bos(struct vc4_exec_info *exec, struct drm_file *file)
+{
+	const struct drm_vc4_submit_cl *args = exec->args;
+	u32 *handles;
+	int error = 0;
+
+	if (args->bo_handle_count == 0)
+		return -EINVAL;
+	exec->bo = kcalloc(args->bo_handle_count, sizeof(*exec->bo), GFP_KERNEL);
+	handles = kcalloc(args->bo_handle_count, sizeof(*handles), GFP_KERNEL);
+	if (exec->bo == NULL || handles == NULL) {
+		error = -ENOMEM;
+	} else if (copy_from_user(handles, (const void __user *)(uintptr_t)args->bo_handles,
+	    args->bo_handle_count * sizeof(*handles)) != 0) {
+		error = -EFAULT;
+	} else {
+		for (; exec->bo_count < args->bo_handle_count; exec->bo_count++) {
+			struct drm_gem_object *obj = drm_gem_object_lookup(file, handles[exec->bo_count]);
+
+			if (obj == NULL) {
+				error = -ENOENT;
+				break;
+			}
+			exec->bo[exec->bo_count] = &to_vc4_bo(obj)->base;
+		}
+	}
+	kfree(handles);
+	return error;
+}
+
+static void
+job_put_bos(struct vc4_exec_info *exec)
+{
+	struct drm_vc4_bo *bo, *next;
+
+	list_for_each_entry_safe(bo, next, &exec->unref_list, unref_head) {
+		list_del_init(&bo->unref_head);
+		drm_gem_object_put(&bo->base.base);
+	}
+	for (u32 i = 0; i < exec->bo_count; i++)
+		drm_gem_object_put(&exec->bo[i]->base);
+	kfree(exec->bo);
+}
+
+static int
+submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_submit_cl *args = data;
+	struct pd_vc4_dev *v = to_pd_vc4(drm);
+	struct drm_syncobj *out = NULL, *in;
+	struct vc4_exec_info exec = { .args = args };
+	int error;
+
+	if ((error = submit_args_check(args)) != 0)
+		return error;
+	if (args->in_sync != 0) {
+		if ((in = drm_syncobj_find(file, args->in_sync)) == NULL)
+			return -ENOENT;
+		drm_syncobj_put(in);	// every fence this driver makes has signalled
+	}
+	if (args->out_sync != 0 && (out = drm_syncobj_find(file, args->out_sync)) == NULL)
+		return -ENOENT;
+
+	INIT_LIST_HEAD(&exec.unref_list);
+	mutex_lock(&v->job_lock);
+	if ((error = job_lookup_bos(&exec, file)) == 0) {
+		error = vc4_cl_validate(drm, &exec);
+		if (error > 0)		// copy_from_user's count of bytes it left
+			error = -EFAULT;
+		if (error == 0)
+			error = pd_vc4_hw_run(v, &exec);
+	}
+	job_put_bos(&exec);
+	if (error == 0)
+		args->seqno = ++v->seqno;
+	mutex_unlock(&v->job_lock);
+
+	if (out != NULL) {
+		struct dma_fence *f = dma_fence_get_stub();
+
+		drm_syncobj_replace_fence(out, f);
+		dma_fence_put(f);
+		drm_syncobj_put(out);
+	}
+	return error;
+}
+
+static const struct drm_ioctl_desc pd_vc4_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(VC4_SUBMIT_CL, submit_cl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_WAIT_SEQNO, wait_seqno, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_WAIT_BO, wait_bo, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_CREATE_BO, create_bo, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_MMAP_BO, mmap_bo, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_CREATE_SHADER_BO, create_shader_bo, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_GET_PARAM, get_param, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_SET_TILING, set_tiling, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_GET_TILING, get_tiling, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(VC4_LABEL_BO, label_bo, DRM_RENDER_ALLOW),
+};
+
+DEFINE_DRM_GEM_FOPS(pd_vc4_fops);
+
+static const struct drm_driver pd_vc4_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ,
+	.ioctls = pd_vc4_ioctls,
+	.num_ioctls = ARRAY_SIZE(pd_vc4_ioctls),
+	.fops = &pd_vc4_fops,
+	// mesa picks its vc4 driver by this name
+	.name = "vc4",
+	.desc = "VideoCore IV for PureDarwin",
+	.major = 0,
+	.minor = 0,
+};
+
 static int
 pd_vc4_probe(struct platform_device *pdev)
 {
-	dev_info(&pdev->dev, "vc4: V3D found, not driven yet (docs/pi3b/VC4-PLAN.md, stage 2)\n");
-	return (-ENODEV);
+	struct pd_vc4_dev *v;
+	int error;
+
+	v = devm_drm_dev_alloc(&pdev->dev, &pd_vc4_driver, struct pd_vc4_dev, drm);
+	if (IS_ERR(v))
+		return PTR_ERR(v);
+	v->pdev = pdev;
+	mutex_init(&v->job_lock);
+	mutex_init(&v->bo_lock);
+	INIT_LIST_HEAD(&v->bo_cache);
+	platform_set_drvdata(pdev, v);
+	v->regs = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(v->regs))
+		return PTR_ERR(v->regs);
+	if ((error = pd_vc4_hw_init(v)) != 0)
+		return error;
+	pd_vc4_mmap_register();
+	if ((error = drm_dev_register(&v->drm, 0)) != 0) {
+		dev_err(&pdev->dev, "vc4: drm_dev_register: %d\n", error);
+		return error;
+	}
+	dev_info(&pdev->dev, "vc4: registered\n");
+	return 0;
 }
 
 static const struct of_device_id pd_vc4_match[] = {

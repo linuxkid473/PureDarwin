@@ -594,8 +594,8 @@ int vc4_get_rcl(struct drm_device *dev, struct vc4_exec_info *exec)
 	}
 
 	if (has_bin &&
-	    (args->max_x_tile > exec->bin_tiles_x ||
-	     args->max_y_tile > exec->bin_tiles_y)) {
+	    (args->max_x_tile >= exec->bin_tiles_x ||
+	     args->max_y_tile >= exec->bin_tiles_y)) {
 		DRM_ERROR("Render tiles (%d,%d) outside of bin config "
 			  "(%d,%d)\n",
 			  args->max_x_tile, args->max_y_tile,
