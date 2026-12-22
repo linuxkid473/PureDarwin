@@ -127,6 +127,7 @@ private:
 	uint64_t                fNextHubPollMs;
 	uint8_t                 fRootSpeed;
 	uint8_t                 fRootTries;
+	uint8_t                 fPipeErrors;
 	uint8_t                 fStatusCount;
 	uint32_t                fLastHcint;
 	uint32_t                fTimeouts;

@@ -6,7 +6,7 @@ Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`.
 ## Status in one paragraph
 
 Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots on a **real Raspberry Pi 3B** from its SD card to the
-**Argon desktop**, with USB keyboard and mouse input (2026-12-22; one stuck-key bug, below). It was brought up in QEMU's `raspi3b` first; see
+**Argon desktop**, with USB keyboard and mouse input (2026-12-22). It was brought up in QEMU's `raspi3b` first; see
 [Real hardware](#real-hardware) for what was and was not checked on the board, and the sections below for the QEMU work.
 
 ## Real hardware
@@ -27,9 +27,9 @@ removed (all three changed together) the desktop went from unusably slow to "muc
   entry of others alone, and sets `HFIR` for a high-speed port. These changed in two steps together with retry and
   logging, so the effect of the `HFIR` and `HCFG` changes alone was not isolated.
 
-**Known bug:** after typing a command in Terminal, Enter kept repeating with the keyboard untouched (seen once,
-2026-12-22). Suspected, not confirmed: a lost key-release report in the split interrupt transfers, where the start and
-complete splits are not scheduled by microframe. Keyboard input is therefore not reliable yet.
+**Stuck Enter key (fixed):** one tap repeated until Terminal was quit. The driver now tracks the interrupt data toggle
+itself instead of reading it back from `HCTSIZ`, and asks a boot keyboard to resend its state every 100 ms (`SET_IDLE`).
+Confirmed gone on the board. Both changed together, so which one was the cure is not known.
 
 **Boot path used:** not the pftf UEFI route. The Pi firmware loads the `pi3` loader as `kernel8.img` with the kernel
 collection and boot-args in an initrd, as QEMU `-kernel` does. `scripts/make-sdcard-boot.sh` builds such a card image (it

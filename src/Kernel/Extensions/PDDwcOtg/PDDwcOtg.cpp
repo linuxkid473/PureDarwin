@@ -162,6 +162,7 @@ PDDwcOtg::threadMain(void)
 	fRootTries = 0;
 	fLastHcint = 0;
 	fTimeouts = 0;
+	fPipeErrors = 0;
 
 	if (!powerOnUsb())
 		PD_LOG("the firmware did not confirm the USB power-on, going on\n");
@@ -769,12 +770,14 @@ PDDwcOtg::configureHid(PDDwcDevice *d, const uint8_t *cfg, uint16_t cfgLen)
 	int curIface = -1;
 	uint16_t reportLen = 0;
 	bool curHid = false;
+	bool keyboard = false;
 
 	for (unsigned o = 9; o + 2 <= cfgLen && cfg[o] >= 2; o += cfg[o]) {
 		const uint8_t *p = cfg + o;
 		if (p[1] == 4 && p[0] >= 9) {
 			curIface = p[2];
 			curHid = p[5] == 3;
+			keyboard = p[7] == 1;
 			reportLen = 0;
 		} else if (p[1] == 0x21 && curHid && p[0] >= 9) {
 			reportLen = le16(p + 7);
@@ -801,8 +804,9 @@ PDDwcOtg::configureHid(PDDwcDevice *d, const uint8_t *cfg, uint16_t cfgLen)
 				curHid = false;
 				continue;
 			}
-			// SET_IDLE(0): report only changes. A device may stall it, that is fine.
-			control(d, 0x21, 0x0A, 0, (uint16_t)curIface, 0, NULL);
+			// SET_IDLE: a keyboard (boot protocol 1) repeats its state every 100 ms (25 * 4 ms), so a lost release
+			// report is made good; others report only changes. A device may stall it, that is fine.
+			control(d, 0x21, 0x0A, keyboard ? (25U << 8) : 0, (uint16_t)curIface, 0, NULL);
 
 			char name[48];
 			snprintf(name, sizeof(name), "USB HID %04x:%04x", d->vid, d->pid);
@@ -984,12 +988,21 @@ PDDwcOtg::pollPipes(void)
 		int res = transact(p->dev, p->ep, p->mps, true, kTypeInterrupt, p->pid, off, p->mps, &got, 6, &next);
 
 		if (res == kResOk) {
-			p->pid = (next == HCTSIZ_PID_DATA1) ? HCTSIZ_PID_DATA1 : HCTSIZ_PID_DATA0;
+			// one packet, so the toggle simply flips. Kept here rather than read back from HCTSIZ: a keyboard sends
+			// a report only on a change, so one dropped for a wrong toggle (a key release) leaves the key held
+			p->pid = (p->pid == HCTSIZ_PID_DATA0) ? HCTSIZ_PID_DATA1 : HCTSIZ_PID_DATA0;
 			if (got)
 				deliverReport(p, fDmaVirt + off, got);
 		} else if (res == kResStall) {
 			control(p->dev, 0x02, 1, 0, (uint16_t)(0x80 | p->ep), 0, NULL);  // CLEAR_FEATURE ENDPOINT_HALT
 			p->pid = HCTSIZ_PID_DATA0;
+		} else if (res == kResError) {
+			if (fLastHcint & HCINT_DATATGLERR)        // out of step with the device: take its toggle next time
+				p->pid = (p->pid == HCTSIZ_PID_DATA0) ? HCTSIZ_PID_DATA1 : HCTSIZ_PID_DATA0;
+			if (fPipeErrors < 16) {
+				fPipeErrors++;
+				PD_LOG("device %u ep %u: interrupt transfer error, HCINT 0x%x\n", p->dev->addr, p->ep, fLastHcint);
+			}
 		}
 		p->nextMs = nowMs() + p->interval;
 	}
