@@ -5,6 +5,12 @@
 # Copyright (c) 2026 The PureDarwin Project
 # SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
+# an image that boots to the text console has /etc/pd-boot-to-console: at boot nothing is started, and a clean
+# exit keeps launchd from trying again. /usr/bin/desktop sets ARGON_START
+if [ -z "$ARGON_START" ] && [ -f /etc/pd-boot-to-console ]; then
+    exit 0
+fi
+
 # the session runs in the user's gui domain, where launchd keeps its LaunchAgents
 if [ -z "$ARGON_IN_GUI_DOMAIN" ] && [ -x /usr/libexec/gui-session ]; then
     ARGON_IN_GUI_DOMAIN=1 exec /usr/libexec/gui-session "$0" "$@"

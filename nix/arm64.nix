@@ -854,6 +854,23 @@ EOF
     echo "== cores: $(sysctl -n hw.ncpu)"
     EOF
     chmod +x $out/usr/bin/gpuinfo
+    # the pi boots to the text console, the desktop starts when asked for
+    touch $out/etc/pd-boot-to-console
+    cat > $out/usr/bin/desktop <<'EOF'
+    #!/bin/sh
+    # starts the Argon desktop from the text console
+    [ "$(id -u)" = 0 ] || exec sudo /usr/bin/desktop "$@"
+    if ps -ax | grep -q '[b]in/neuswc'; then
+    	echo "the desktop is already running"
+    	exit 1
+    fi
+    export HOME=/var/root SHELL=/bin/zsh LANG=en_US.UTF-8
+    export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    cd /var/root
+    echo "starting the desktop..."
+    ARGON_START=1 exec /usr/libexec/argon-session "$@" >>/var/log/argon.log 2>&1
+    EOF
+    chmod +x $out/usr/bin/desktop
   '';
   # vulkaninfo with no window system, on the loader without x11
   vulkanToolsNoxArm64Build = mkArm64Build ./pkgs/mesa/vulkan-tools.nix {
