@@ -1,9 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # VideoCore IV (vc4) on the Raspberry Pi 3B: plan
 
-Status 2026-12-22: licence option A (clean room, MIT) chosen. Stage 1 is partly done: the empty `PDDRMvc4` builds, is in
-the BCM2837 collection (0x67e000 bytes left below the kernel) and, in QEMU on one core, matches the V3D node and the
-desktop boots. The `withVc4Drm` Mesa is not done. Nothing has run on a real Pi.
+Licence option A (clean room, MIT) was chosen. This is the plan written before the work; see [Status](#status-2026-12-22)
+at the end for where it stands.
 
 The stock device tree has the V3D node `disabled` and xnu-loader drops such nodes, so the card's tree has to be patched
 (`scripts/enable-v3d-dtb.py`, run by `make-sdcard-boot.sh`).
@@ -65,7 +64,7 @@ binner overflow memory, and V3D cache flushes.
 
 ## Status, 2026-12-22
 
-Built, and run in QEMU with a stand-in V3D (it answers IDENT and finishes every list at once, drawing nothing): the driver
-attaches, reserves 128 MB of buffer memory, and neuswc's jobs from Mesa's vc4 pass the checks and are submitted. No job
-has run on a real V3D yet. On the board: `gpuinfo` prints the render node, the compositor's renderer and the driver's log
-lines. `argon_gfx=cpu` in the boot-args composites on the CPU instead.
+**Running on a real Pi 3B:** the Argon desktop is composited on the VideoCore IV, straight into the firmware's
+framebuffer, with the firmware's hardware cursor. Keyboard, mouse and SD boot work. Licence option A was followed: the
+Linux vc4 kernel driver was not read. The plan above is kept as written; what happened is in
+[README.md](README.md#videocore-iv-ethernet-and-the-console).

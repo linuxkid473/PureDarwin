@@ -1,0 +1,75 @@
+Test stand-in only: a V3D that answers IDENT and finishes every list at once, drawing nothing (PD_FAKE_V3D=1).
+
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -45,6 +45,55 @@
+                     sysbus_mmio_get_region(SYS_BUS_DEVICE(uds), 0), -1000);
+ }
+ 
++/*
++ * PureDarwin test aid: a V3D that identifies itself and finishes every control
++ * list at once. Nothing is drawn. Enabled by PD_FAKE_V3D=1.
++ */
++static uint32_t pd_v3d_reg[0x1000 / 4];
++static unsigned pd_v3d_lists[2];
++
++static uint64_t pd_v3d_read(void *opaque, hwaddr off, unsigned size)
++{
++    return off < 0x1000 ? pd_v3d_reg[off / 4] : 0;
++}
++
++static void pd_v3d_write(void *opaque, hwaddr off, uint64_t value,
++                         unsigned size)
++{
++    switch (off) {
++    case 0x108: /* CT0EA */
++    case 0x10c: /* CT1EA */
++    {
++        int t = off == 0x10c;
++        uint32_t ca = pd_v3d_reg[(0x110 + t * 4) / 4];
++        if (pd_v3d_lists[t]++ < 8 || pd_v3d_lists[t] % 500 == 0) {
++            fprintf(stderr, "fake-v3d: ct%d list %u: 0x%08x..0x%08x\n",
++                    t, pd_v3d_lists[t], ca, (uint32_t)value);
++        }
++        pd_v3d_reg[(0x110 + t * 4) / 4] = value;
++        pd_v3d_reg[(t ? 0x138 : 0x134) / 4]++;
++        break;
++    }
++    case 0x134:
++    case 0x138:
++        pd_v3d_reg[off / 4] = 0;
++        return;
++    case 0x030: /* INTCTL, write one to clear */
++        pd_v3d_reg[off / 4] &= ~value;
++        return;
++    }
++    if (off >= 0x100 || off >= 0x20) {
++        pd_v3d_reg[off / 4] = value;
++    }
++}
++
++static const MemoryRegionOps pd_v3d_ops = {
++    .read = pd_v3d_read,
++    .write = pd_v3d_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
+ static void bcm2835_peripherals_init(Object *obj)
+ {
+     BCM2835PeripheralState *s = BCM2835_PERIPHERALS(obj);
+@@ -527,6 +576,14 @@
+     create_unimp(s, &s->ave0, "bcm2835-ave0", AVE0_OFFSET, 0x8000);
+     create_unimp(s, &s->v3d, "bcm2835-v3d", V3D_OFFSET, 0x1000);
+     create_unimp(s, &s->sdramc, "bcm2835-sdramc", SDRAMC_OFFSET, 0x100);
++    if (getenv("PD_FAKE_V3D")) {
++        MemoryRegion *mr = g_new0(MemoryRegion, 1);
++        pd_v3d_reg[0] = 0x02443356;
++        pd_v3d_reg[1] = 0x00000001;
++        memory_region_init_io(mr, OBJECT(s), &pd_v3d_ops, NULL,
++                              "pd-fake-v3d", 0x1000);
++        memory_region_add_subregion_overlap(&s->peri_mr, V3D_OFFSET, mr, 0);
++    }
+ }
+ 
+ static void bcm2835_peripherals_class_init(ObjectClass *oc, const void *data)

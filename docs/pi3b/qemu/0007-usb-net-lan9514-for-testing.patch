@@ -1,0 +1,161 @@
+Test stand-in only: usb-net,lan9514=on behaves like the Pi 3B's LAN9514 as PDDwcOtg drives it.
+
+--- a/hw/usb/dev-network.c
++++ b/hw/usb/dev-network.c
+@@ -641,6 +641,9 @@
+ 
+     unsigned int in_ptr, in_len;
+     uint8_t in_buf[2048];
++
++    bool lan9514;           /* test stand-in for the Pi 3B's LAN9514 */
++    uint32_t lanreg[0x50 + 0x40];
+ 
+     USBEndpoint *intr;
+     USBEndpoint *bulk_in;
+@@ -1055,8 +1058,49 @@
+     }
+ 
+     return USB_RET_STALL;
++}
++
++static const USBDesc desc_lan9514 = {
++    .id = {
++        .idVendor          = 0x0424,
++        .idProduct         = 0xec00,
++        .bcdDevice         = 0,
++        .iManufacturer     = STRING_MANUFACTURER,
++        .iProduct          = STRING_PRODUCT,
++        .iSerialNumber     = STRING_SERIALNUMBER,
++    },
++    .full = &desc_device_net,
++    .str  = usb_net_stringtable,
++};
++
++/* registers 0x000-0x13c, one word each */
++static uint32_t *lan_reg(USBNetState *s, int off)
++{
++    return &s->lanreg[(off >> 2) & 0x4f];
+ }
+ 
++static void usb_net_lan_write(USBNetState *s, int off, uint32_t v)
++{
++    if (off == 0x14) {
++        v &= ~(1u << 3);                    /* lite reset done */
++    } else if (off == 0x20) {
++        v &= ~(1u << 4);                    /* PHY reset done */
++    } else if (off == 0x114) {
++        unsigned reg = (v >> 6) & 0x1f;
++        uint32_t *phy = &s->lanreg[0x50 + reg];
++        if (v & 2) {
++            *phy = *lan_reg(s, 0x118) & 0xffff;
++            if (reg == 0) {
++                *phy &= ~0x8200u;
++            }
++        } else {
++            *lan_reg(s, 0x118) = reg == 1 ? 0x782d : reg == 5 ? 0x41e1 : *phy;
++        }
++        v &= ~1u;                           /* not busy */
++    }
++    *lan_reg(s, off) = v;
++}
++
+ static void usb_net_handle_reset(USBDevice *dev)
+ {
+ }
+@@ -1072,6 +1116,18 @@
+         return;
+     }
+ 
++    if (s->lan9514 && request == (VendorDeviceRequest | 0xa1) && length >= 4 &&
++        index < 0x140) {
++        stl_le_p(data, index == 0 ? 0xec000002 : *lan_reg(s, index));
++        p->actual_length = 4;
++        return;
++    }
++    if (s->lan9514 && request == (VendorDeviceOutRequest | 0xa0) && length >= 4 &&
++        index < 0x140) {
++        usb_net_lan_write(s, index, ldl_le_p(data));
++        return;
++    }
++
+     switch(request) {
+     case ClassInterfaceOutRequest | USB_CDC_SEND_ENCAPSULATED_COMMAND:
+         if (!is_rndis(s) || value || index != 0) {
+@@ -1177,7 +1233,10 @@
+         return;
+     }
+     if (!s->in_len) {
+-        p->status = USB_RET_NAK;
++        /* with HW_CFG BIR clear the chip answers an empty FIFO with no data */
++        if (!s->lan9514 || (*lan_reg(s, 0x14) & (1u << 12))) {
++            p->status = USB_RET_NAK;
++        }
+         return;
+     }
+     len = s->in_len - s->in_ptr;
+@@ -1216,6 +1275,21 @@
+     usb_packet_copy(p, &s->out_buf[s->out_ptr], sz);
+     s->out_ptr += sz;
+ 
++    if (s->lan9514) {
++        /* two command words, the second holding the length, then the frame */
++        if (s->out_ptr >= 8) {
++            uint32_t a = ldl_le_p(s->out_buf), n = ldl_le_p(s->out_buf + 4) & 0x7ff;
++            if (s->out_ptr >= 8 + n) {
++                if ((a & 0x3000) == 0x3000 && (a & 0x7ff) == n && (*lan_reg(s, 0x100) & 8)) {
++                    qemu_send_packet(qemu_get_queue(s->nic), s->out_buf + 8, n);
++                } else {
++                    fprintf(stderr, "lan9514: bad transmit words %08x %08x\n", a, n);
++                }
++                s->out_ptr = 0;
++            }
++        }
++        return;
++    }
+     if (!is_rndis(s)) {
+         if (p->iov.size % 64 || p->iov.size == 0) {
+             qemu_send_packet(qemu_get_queue(s->nic), s->out_buf, s->out_ptr);
+@@ -1292,6 +1366,25 @@
+         return -1;
+     }
+ 
++    if (s->lan9514) {
++        size_t n = size < 60 ? 60 : size;
++        if (!(*lan_reg(s, 0x100) & 4)) {
++            return -1;
++        }
++        if (n + 10 > sizeof(s->in_buf)) {
++            return -1;
++        }
++        if (s->in_len > 0) {
++            return 0;
++        }
++        /* status word, two pad bytes, the frame, four bytes of check sequence */
++        memset(s->in_buf, 0, n + 10);
++        stl_le_p(s->in_buf, (uint32_t)(n + 4) << 16);
++        memcpy(s->in_buf + 6, buf, size);
++        s->in_len = n + 10;
++        s->in_ptr = 0;
++        return size;
++    }
+     if (is_rndis(s)) {
+         if (s->rndis_state != RNDIS_DATA_INITIALIZED) {
+             return -1;
+@@ -1361,6 +1454,9 @@
+ {
+     USBNetState *s = USB_NET(dev);
+ 
++    if (s->lan9514) {
++        dev->usb_desc = &desc_lan9514;
++    }
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
+ 
+@@ -1409,6 +1505,7 @@
+ 
+ static const Property net_properties[] = {
+     DEFINE_NIC_PROPERTIES(USBNetState, conf),
++    DEFINE_PROP_BOOL("lan9514", USBNetState, lan9514, false),
+ };
+ 
+ static void usb_net_class_initfn(ObjectClass *klass, const void *data)

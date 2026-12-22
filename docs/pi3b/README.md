@@ -1,13 +1,16 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # Darwin 25 on the Raspberry Pi 3B (BCM2837): port notes
 
-Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`.
+Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`. GPU, Ethernet and the console boot are on `pd-arm-pi3b-vc4`, on top of it.
 
 ## Status in one paragraph
 
 Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots on a **real Raspberry Pi 3B** from its SD card to the
 **Argon desktop**, with USB keyboard and mouse input (2026-12-22). It was brought up in QEMU's `raspi3b` first; see
 [Real hardware](#real-hardware) for what was and was not checked on the board, and the sections below for the QEMU work.
+
+On `pd-arm-pi3b-vc4` the board boots to a text console, has wired Ethernet, and `desktop` starts an Argon desktop
+composited on the VideoCore IV; see [VideoCore IV, Ethernet and the console](#videocore-iv-ethernet-and-the-console).
 
 ## Real hardware
 
@@ -38,8 +41,64 @@ is a cleaned-up form of the commands used; the script itself has not been run on
 **Debugging without a serial cable:** boot with a `boot-uuid=` that matches nothing. The kernel waits for root with the
 text console on screen, and `PDDwcOtg` prints a status line every 5 s until it has two HID interfaces (at most 60 lines).
 
-**Not checked on the board:** the core count actually running (`hw.ncpu`), stability over time, hot plug, the on-board
-Ethernet (found on USB, no driver), serial output, other boards, keyboards or cards.
+**Not checked on the board:** stability over time, hot plug, serial output, other boards, keyboards or cards. (This
+section is the first boot; the next one is what came after.)
+
+## VideoCore IV, Ethernet and the console
+
+Results are from the screen of one Pi 3B (2026-12-22); no serial log.
+
+### Seen working on the board
+
+* Desktop composited by the VideoCore IV through `PDDRMvc4` and Mesa's vc4, four cores. 5100 GPU jobs with none lost or
+  retried once caches were maintained around each job.
+* Compositing straight into the firmware framebuffer: about twice as fast as reading frames back (by eye).
+* Firmware hardware cursor: the pointer moves without any repaint.
+* Sending a window's picture to the GPU only when it changes: dragging is much better (by eye; not re-measured).
+* Boot to a text console, `desktop` to start the desktop. Once the account has a password the console asks for it.
+* Ethernet on the LAN9514: DHCP from a home router and `ping` to the internet.
+
+### How it fits together
+
+| Piece | Where | Notes |
+|---|---|---|
+| V3D driver | `src/Kernel/Extensions/PDDRMvc4` | MIT, over Mesa's MIT validator. Boot-arg `pdvc4=1`. The V3D is powered by mailbox tag `0x38030`, power domain 11; `ENABLE_QPU` is refused by this firmware. |
+| Coherency | same | `dc cvac`/`civac` around every job; the write-combined kernel mappings cannot be relied on. |
+| Screen and cursor | `include/uapi/pd_vc4_scanout.h` | Two private ioctls: the framebuffer as a buffer (`0x0f`), the firmware cursor (`0x10`, mailbox tags `0x8010`/`0x8011`). |
+| Compositor | `neuswc`, `neuwld` | `wld_gl_buffer_changed` tracks what each window changed. |
+| Ethernet | `PDDwcOtg/PDDwcOtgLan.cpp`, `PDDwcOtgNet.cpp` | On the existing USB host driver; register values and bring-up order from FreeBSD's `if_smsc` (BSD-2-Clause). The MAC address comes from the firmware. `IONetworkingFamily` must be in the collection, and a subclass must be built with `__PRIVATE_SPI__` like the family, or its vtable is wrong and the kernel panics. |
+
+Switches: boot-args `argon_gfx=cpu` (CPU compositing), `argon_direct=0` (read frames back), `argon_stats=1`. Environment
+variables for `neuswc`, settable in `/etc/neuswc.env`: `ARGON_HW_CURSOR=0`, `ARGON_GFX_REUPLOAD=1` (send everything that
+is drawn again, to rule the change tracking out if a window looks stale), `ARGON_GFX_STATS=1`, `ARGON_GFX_TRACE=1`.
+`gpuinfo` prints what is compositing.
+
+### Making a card
+
+```bash
+nix build .#image-arm64-bcm2837-desktop .#kc.arm64.bcm2837.release
+docs/pi3b/scripts/grow-root.sh card-root.img 16000000000        # on Linux, on a copy of the image
+docs/pi3b/scripts/make-sdcard-boot.sh card-root.img card.img xnu-loader.Image kernel boot-args.txt firmware/
+sudo dd if=card.img of=/dev/rdiskN bs=4m                        # erases the card: check N
+sudo python3 docs/pi3b/scripts/free-rest-of-card.py /dev/rdiskN <card size in bytes>
+```
+
+The last step moves the GPT's backup to the end of the card, so the space after Darwin's partition can be used.
+
+### Measured while dragging, before the change tracking
+
+About 5 frames a second: roughly 90 ms of compositor CPU per frame, of which writing to the screen was 4-5 ms. Per GPU
+job: cache maintenance 2-3.5 ms, bin 0.1 ms, render 0.6-2.8 ms. The upload trace showed the wallpaper and the window
+being sent again on every frame, with single uploads of up to 34 ms.
+
+### Not verified, or not done
+
+* Swap. `/System/Volumes/VM` now exists and the compressor may use 512 MB, but no swap file has been seen. A memory
+  pressure run in QEMU panicked once (ticket spinlock timeout); a second run with a longer timeout did not finish.
+* `crashreporterd` dies at start on this board (`EXC_GUARD` on a Mach port, cause not found) and launchd restarted it
+  for ever. The Pi image now disables it.
+* Ethernet: throughput, unplugging the cable, long runs.
+* 1080p for the console with a 720p desktop, and booting a second system from the free space: not done.
 
 ## What was done
 
@@ -104,7 +163,10 @@ QEMU: 11.1.4 (GPL-2.0-only; a host tool, nothing from it is in the image), confi
 (`--disable-pvg` because the macOS 27 SDK no longer has the ParavirtualizedGraphics types `apple-gfx.m` uses).
 Patch `qemu/0001-bcm2835-property-fb-bus-alias.patch` makes the mailbox return the framebuffer *bus* address with the 0xC0000000
 alias, as the real firmware does. Patches 0002-0004 were attempts to boot from the emulated SD card through UEFI; the SD
-model gaps were not solved and that route was abandoned. They are kept for the record.
+model gaps were not solved and that route was abandoned. They are kept for the record. `qemu/0005`-`0007` are test stand-ins for hardware QEMU does not have: a V3D that
+answers and finishes every list without drawing (`PD_FAKE_V3D=1`), the firmware cursor tags (logged to stderr), and a
+`usb-net` that behaves like the LAN9514 (`-device usb-net,netdev=n0,lan9514=on`). Passing against them shows the driver
+agrees with the stand-in, not with the chip.
 
 ## USB driver (PDDwcOtg)
 
@@ -195,6 +257,8 @@ Verified in QEMU: boot to shell (`uname -a`, `hw.ncpu` 1), serial and framebuffe
 timer interrupt routing, ramdisk root, mailbox USB power-on, root hub + hub + keyboard + mouse enumeration, report descriptors,
 typed text reaching the shell and the Argon login window and Terminal.app through the USB path, SD card identification and reads,
 GPT + ext4 root by UUID, launchd, loginwindow, neuswc CPU compositing, Dock, menu bar, Terminal.app. See `evidence/`.
+
+The list below is for `pd-arm-pi3b`; GPU and Ethernet have moved on since, see above.
 
 **Not verified / not done:**
 

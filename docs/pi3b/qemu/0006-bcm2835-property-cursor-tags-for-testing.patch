@@ -1,0 +1,27 @@
+Test stand-in only: accept the firmware cursor tags and log them. Independent of 0001.
+
+--- a/hw/misc/bcm2835_property.c
++++ b/hw/misc/bcm2835_property.c
+@@ -51,6 +51,22 @@
+         switch (tag) {
+         case RPI_FWREQ_PROPERTY_END:
+             break;
++        case 0x00008010: /* set cursor info: log it, answer "taken" (test stand-in) */
++            fprintf(stderr, "cursor info %ux%u bus 0x%08x hot %u,%u first 0x%08x\n",
++                    ldl_le_phys(&s->dma_as, value + 12), ldl_le_phys(&s->dma_as, value + 16),
++                    ldl_le_phys(&s->dma_as, value + 24), ldl_le_phys(&s->dma_as, value + 28),
++                    ldl_le_phys(&s->dma_as, value + 32),
++                    ldl_le_phys(&s->dma_as, ldl_le_phys(&s->dma_as, value + 24) & 0x3fffffff));
++            stl_le_phys(&s->dma_as, value + 12, 0);
++            resplen = 4;
++            break;
++        case 0x00008011: /* set cursor state */
++            fprintf(stderr, "cursor state on %u at %u,%u flags %u\n",
++                    ldl_le_phys(&s->dma_as, value + 12), ldl_le_phys(&s->dma_as, value + 16),
++                    ldl_le_phys(&s->dma_as, value + 20), ldl_le_phys(&s->dma_as, value + 24));
++            stl_le_phys(&s->dma_as, value + 12, 0);
++            resplen = 4;
++            break;
+         case RPI_FWREQ_GET_FIRMWARE_REVISION:
+             stl_le_phys(&s->dma_as, value + 12, 346337);
+             resplen = 4;
