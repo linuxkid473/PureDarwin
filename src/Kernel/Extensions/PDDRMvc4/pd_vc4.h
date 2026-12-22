@@ -29,6 +29,13 @@ struct pd_vc4_dev {
 	struct mutex job_lock;
 	u64 seqno;
 	unsigned int failed_jobs;
+	unsigned int done_jobs;
+	u32 cs_seen;		// thread status bits of the running job
+
+	// the firmware mailbox, kept for power cycling a hung V3D
+	void __iomem *mbox;
+	volatile u32 *mbox_buf;
+	u32 mbox_bus;
 
 	void *overflow;
 	u32 overflow_bus;

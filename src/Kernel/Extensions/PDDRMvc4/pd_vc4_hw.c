@@ -63,6 +63,7 @@
 #define TAG_GET_VC_MEMORY	0x00010006
 #define TAG_SET_DOMAIN_STATE	0x00038030
 #define CLOCK_V3D		5
+#define DOMAIN_V3D		11	// as this tag numbers the domains, from 1
 
 #define JOB_TIMEOUT_MS		2000
 
@@ -155,7 +156,6 @@ mbox_log(struct pd_vc4_dev *v, struct mbox *mb, const char *what, u32 tag, u32 *
 static void
 power_sequence(struct pd_vc4_dev *v, struct mbox *mb)
 {
-	static const u32 domains[] = { 11, 10 };	// V3D as this tag numbers it, from 1, and from 0
 	u32 val[3], rate = 0;
 
 	val[0] = 0;
@@ -177,26 +177,12 @@ power_sequence(struct pd_vc4_dev *v, struct mbox *mb)
 	val[1] = 1;
 	mbox_log(v, mb, "clock on", TAG_SET_CLOCK_STATE, val, 2);
 
-	val[0] = 1;
-	mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
+	// what switches it on for a Pi 3B: the firmware's V3D power domain (enable QPU is refused there)
+	val[0] = DOMAIN_V3D;
+	val[1] = 1;
+	mbox_log(v, mb, "power domain on", TAG_SET_DOMAIN_STATE, val, 2);
 	if (v3d_answers(v))
 		return;
-
-	for (unsigned int i = 0; i < ARRAY_SIZE(domains); i++) {
-		val[0] = domains[i];
-		val[1] = 1;
-		mbox_log(v, mb, "power domain on", TAG_SET_DOMAIN_STATE, val, 2);
-		if (v3d_answers(v))
-			return;
-		val[0] = 1;
-		mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
-		if (v3d_answers(v))
-			return;
-	}
-
-	// a firmware that believes the QPUs are already on refuses until they have been turned off
-	val[0] = 0;
-	mbox_log(v, mb, "disable QPU", TAG_ENABLE_QPU, val, 1);
 	val[0] = 1;
 	mbox_log(v, mb, "enable QPU", TAG_ENABLE_QPU, val, 1);
 }
@@ -219,9 +205,27 @@ power_on(struct pd_vc4_dev *v)
 
 	power_sequence(v, &mb);
 
-	// the page is kept: after a timeout the firmware still owns it
-	iounmap(mb.regs);
+	v->mbox = mb.regs;
+	v->mbox_buf = mb.buf;
+	v->mbox_bus = mb.bus;
 	return 0;
+}
+
+// a hung binner or renderer survives the thread reset bits, so the block is switched off and on again
+static void
+power_cycle(struct pd_vc4_dev *v)
+{
+	u32 val[2];
+	int error = 0;
+
+	for (u32 on = 0; on <= 1 && error == 0; on++) {
+		val[0] = DOMAIN_V3D;
+		val[1] = on;
+		error = mbox_tag(v, v->mbox, v->mbox_buf, v->mbox_bus, TAG_SET_DOMAIN_STATE, val, 2);
+	}
+	if (error != 0 || !v3d_answers(v))
+		dev_err(&v->pdev->dev, "vc4: power cycle failed: %d\n", error);
+	v3d_wr(v, V3D_INTDIS, INT_ALL);
 }
 
 static void
@@ -294,8 +298,8 @@ job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, unsigned int *blocks_u
 			v3d_wr(v, V3D_INTCTL, INT_OUTOMEM);
 			(*blocks_used)++;
 		}
-		if ((v3d_rd(v, cs_reg) & CTCS_ERR) != 0)
-			return -EIO;
+		// the error bit shows on lists that go on to finish, so it is only remembered for the log
+		v->cs_seen |= v3d_rd(v, cs_reg);
 		us = ktime_us_delta(ktime_get(), start);
 		if (us > JOB_TIMEOUT_MS * 1000)
 			return -ETIMEDOUT;
@@ -314,6 +318,7 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	int error = 0;
 
 	dsb_sy();		// the lists and buffers written through write-combining reach memory first
+	v->cs_seen = 0;
 	threads_reset(v);
 	v3d_wr(v, V3D_L2CACTL, L2CACTL_CLEAR | L2CACTL_ENABLE);
 	v3d_wr(v, V3D_SLCACTL, SLCACTL_ALL);
@@ -339,9 +344,16 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 		goto reset;
 	}
 	dsb_sy();
+	// the first few say in the log that the V3D works
+	if (v->done_jobs < 3)
+		dev_info(&v->pdev->dev, "vc4: job %u done, thread status seen 0x%x, errstat 0x%x\n", v->done_jobs + 1,
+		    v->cs_seen, v3d_rd(v, V3D_ERRSTAT));
+	if (++v->done_jobs % 600 == 0)
+		dev_info(&v->pdev->dev, "vc4: %u jobs done, %u failed\n", v->done_jobs, v->failed_jobs);
 	return 0;
 
 reset:
 	threads_reset(v);
+	power_cycle(v);
 	return error;
 }
