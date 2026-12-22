@@ -183,7 +183,8 @@ pd_vc4_mmap_pages(struct linux_file *filp, off_t offset, size_t size, int prot,
 	phys = to_vc4_bo(obj)->base.paddr & ~PD_VC4_BUS_UNCACHED;
 	for (unsigned long i = 0; i < npages; i++)
 		pages[i] = (phys >> PAGE_SHIFT) + i;
-	*wimg = PD_DRI_WIMG_WCOMB;
+	// cached: mesa reads finished frames back through this, and every job cleans and invalidates what it touches
+	*wimg = PD_DRI_WIMG_DEFAULT;
 	*release = mmap_release;
 	*release_arg = obj;
 	return 0;
