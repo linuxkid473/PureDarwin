@@ -325,6 +325,8 @@ enum wld_gl_present_result wld_gl_present_scanout(struct wld_renderer *renderer,
                                                   struct wld_buffer *cursor, int32_t cursor_x, int32_t cursor_y,
                                                   const pixman_region32_t *damage, int index);
 const char *wld_gl_renderer_name(struct wld_renderer *renderer);
+// a buffer's pixels changed (NULL region: all of them); from then on only reported changes are sent to the GPU
+void wld_gl_buffer_changed(struct wld_renderer *renderer, struct wld_buffer *buffer, const pixman_region32_t *region);
 // the render node the GL renderer draws on, NULL when it has none or it is not known
 const char *wld_gl_renderer_render_node(struct wld_renderer *renderer);
 // a client's dma-buf (a DRM fourcc, one plane) as a buffer the renderer draws from without a copy, NULL when it cannot be imported

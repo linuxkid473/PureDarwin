@@ -1240,9 +1240,17 @@ attach(struct view *base, struct wld_buffer *buffer)
 	uint32_t new_height = buffer ? buffer->height : 0;
 	int ret;
 
+#ifdef ENABLE_DARWIN_FB
+	// drawn from in place, another buffer of the same window holds a different picture
+	bool other_buffer = buffer != view->base.buffer;
+#endif
 	if ((ret = renderer_attach(view, buffer)) < 0) {
 		return ret;
 	}
+#ifdef ENABLE_DARWIN_FB
+	if (other_buffer && view->buffer == buffer)
+		fb_buffer_changed(view->buffer, NULL);
+#endif
 
 	/* Schedule updates on the screens the view was previously
 	 * visible on. */
@@ -1997,6 +2005,9 @@ calculate_damage(void)
 		if (pixman_region32_not_empty(surface_damage)) {
 			view->buffer_opaque_valid = false;
 			renderer_flush_view(view);
+#ifdef ENABLE_DARWIN_FB
+			fb_buffer_changed(view->buffer, surface_damage);
+#endif
 
 			/* Translate surface damage to global coordinates. */
 			pixman_region32_translate(surface_damage,

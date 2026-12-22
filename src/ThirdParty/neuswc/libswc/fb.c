@@ -1061,6 +1061,21 @@ gpu_present_flip(struct wld_buffer *buffer, struct wld_buffer *cursor, int32_t c
 	return true;
 }
 
+// a window's picture changed: the GPU renderer then sends only that, not all it draws
+void
+fb_buffer_changed(struct wld_buffer *buffer, const pixman_region32_t *region)
+{
+#ifdef __PUREDARWIN__
+	const char *off = getenv("ARGON_GFX_REUPLOAD");
+
+	if (gpu.active && buffer && !(off && strcmp(off, "1") == 0))
+		wld_gl_buffer_changed(swc_fb.backend.renderer, buffer, region);
+#else
+	(void)buffer;
+	(void)region;
+#endif
+}
+
 // A render-only GPU that can draw into the screen itself (PDDRMvc4 on the Raspberry Pi's firmware framebuffer):
 // the frame's damage is blitted straight there, so nothing is read back. ARGON_GFX_DIRECT=1 asks for it.
 static struct {

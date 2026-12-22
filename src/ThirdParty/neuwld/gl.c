@@ -199,6 +199,9 @@ struct gl_upload {
 	uint32_t width, height;
 	uint64_t used;
 	bool valid;
+	// the owner says when the pixels change (wld_gl_buffer_changed): only those are sent again
+	bool tracked;
+	pixman_region32_t dirty;	// initialized while tracked
 };
 
 struct gl_renderer {
@@ -673,6 +676,12 @@ static void dmabuf_destroy(struct buffer *buffer)
 
 static const struct wld_buffer_impl gl_dmabuf_impl={ .map=dmabuf_map, .unmap=dmabuf_unmap, .destroy=dmabuf_destroy };
 
+static void untrack(struct gl_upload *slot)
+{
+	if (slot->tracked) pixman_region32_fini(&slot->dirty);
+	slot->tracked=false;
+}
+
 static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const pixman_box32_t *boxes, int count)
 {
 	if (src && src->impl==&gl_dmabuf_impl) {
@@ -694,6 +703,7 @@ static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const p
 		for (unsigned i=1; i<ARRAY_LENGTH(r->uploads); i++)
 			if (r->uploads[i].used < slot->used) slot=&r->uploads[i];
 	}
+	if (slot->buffer != src) untrack(slot);
 	if (slot->buffer != src || slot->width != src->width || slot->height != src->height) {
 		if (slot->texture) glDeleteTextures(1,&slot->texture);
 		if (slot->buffer) wld_buffer_unreference(slot->buffer);
@@ -713,10 +723,26 @@ static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const p
 	slot->used=++r->upload_serial;
 	r->active_upload=slot->texture;
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, src->pitch / 4);
-	if (!slot->valid || !boxes) {
+	pixman_region32_t send;
+	pixman_region32_init(&send);
+	if (slot->valid && slot->tracked) {
+		// send what is both about to be drawn and changed since it was last sent
+		if (boxes) {
+			for (int i=0; i<count; i++)
+				pixman_region32_union_rect(&send,&send,boxes[i].x1,boxes[i].y1,
+				                           boxes[i].x2-boxes[i].x1,boxes[i].y2-boxes[i].y1);
+			pixman_region32_intersect(&send,&send,&slot->dirty);
+		} else {
+			pixman_region32_copy(&send,&slot->dirty);
+		}
+		pixman_region32_subtract(&slot->dirty,&slot->dirty,&send);
+		boxes=pixman_region32_rectangles(&send,&count);
+	}
+	if (!slot->valid || (!slot->tracked && !boxes)) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, src->width, src->height,
 		                GL_BGRA, GL_UNSIGNED_BYTE, src->map);
 		slot->valid=true;
+		if (slot->tracked) pixman_region32_clear(&slot->dirty);
 	} else {
 		for (int i=0; i<count; i++) {
 			int x1=boxes[i].x1<0?0:boxes[i].x1, y1=boxes[i].y1<0?0:boxes[i].y1;
@@ -728,6 +754,7 @@ static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const p
 		}
 	}
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	pixman_region32_fini(&send);
 	wld_unmap(src);
 	GLenum err=glGetError();
 	if (err != GL_NO_ERROR) {
@@ -1060,6 +1087,7 @@ static void destroy(struct wld_renderer *base)
 		if(r->mask_texture) glDeleteTextures(1,&r->mask_texture);
 		for (unsigned i=0;i<ARRAY_LENGTH(r->uploads);i++) {
 			if(r->uploads[i].texture) glDeleteTextures(1,&r->uploads[i].texture);
+			untrack(&r->uploads[i]);
 			if(r->uploads[i].buffer) wld_buffer_unreference(r->uploads[i].buffer);
 		}
 		if(r->present_fbo) glDeleteFramebuffers(1,&r->present_fbo);
@@ -1553,6 +1581,42 @@ EXPORT const char *wld_gl_renderer_render_node(struct wld_renderer *base)
 		}
 	}
 	return NULL;
+}
+
+// The pixels of a buffer drawn from have changed (region in buffer coordinates, NULL for all of them). From the
+// first call on, only what was reported here is sent to the GPU again, so every later change must be reported too.
+EXPORT void wld_gl_buffer_changed(struct wld_renderer *base, struct wld_buffer *src,
+                                  const pixman_region32_t *region)
+{
+	if(!base || !src || wld_nvgl_is(base) || base->impl!=&gl_impl || src->impl==&gl_dmabuf_impl) return;
+	struct gl_renderer *r=gl_renderer(base);
+	struct gl_upload *slot=NULL, *oldest=&r->uploads[0];
+
+	for (unsigned i=0; i<ARRAY_LENGTH(r->uploads); i++) {
+		if (r->uploads[i].buffer == src) { slot=&r->uploads[i]; break; }
+		if (!r->uploads[i].buffer && !slot) slot=&r->uploads[i];
+		if (r->uploads[i].used < oldest->used) oldest=&r->uploads[i];
+	}
+	if (!slot) slot=oldest;
+	if (slot->buffer != src) {
+		if (!make_current(r)) return;
+		if (slot->texture) glDeleteTextures(1,&slot->texture);
+		eglMakeCurrent(r->display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+		untrack(slot);
+		if (slot->buffer) wld_buffer_unreference(slot->buffer);
+		slot->texture=0; slot->valid=false; slot->width=slot->height=0;
+		slot->buffer=src;
+		wld_buffer_reference(src);
+		slot->used=++r->upload_serial;
+	}
+	if (!slot->tracked) {
+		// what changed before now is unknown
+		pixman_region32_init_rect(&slot->dirty,0,0,src->width,src->height);
+		slot->tracked=true;
+	}
+	if (region) pixman_region32_union(&slot->dirty,&slot->dirty,(pixman_region32_t *)region);
+	else pixman_region32_union_rect(&slot->dirty,&slot->dirty,0,0,src->width,src->height);
+	pixman_region32_intersect_rect(&slot->dirty,&slot->dirty,0,0,src->width,src->height);
 }
 
 // what the renderer runs on, for the log and to turn down software rasterisers

@@ -39,6 +39,7 @@ void fb_move_hardware_cursor(int32_t x, int32_t y, int32_t hotspot_x,
 #endif
 // what changed on screen in the frame about to be presented, NULL for everything
 void fb_set_damage(const struct pixman_region32 *damage);
+void fb_buffer_changed(struct wld_buffer *buffer, const struct pixman_region32 *region);
 // marks where a frame's work starts, for ARGON_GFX_STATS
 void fb_frame_begin(void);
 
