@@ -933,7 +933,7 @@ let
         rootMB = 4096;
         inherit rootUUID;
         imageFileName = "puredarwin-arm64-bcm2837-desktop.img";
-        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0 pdvc4=1";
+        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=131072 use_contiguous_hint=0 pdvc4=1";
       };
       kcArm64Sdm670Build = boardKc "sdm670" kernelArm64Sdm670Build { };
       imageExtraPackages = lib.attrValues imageExtraPackageSet;
