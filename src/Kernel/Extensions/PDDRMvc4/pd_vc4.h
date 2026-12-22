@@ -5,6 +5,7 @@
 #define PD_VC4_H
 
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <drm/drm_file.h>
@@ -31,6 +32,8 @@ struct pd_vc4_dev {
 	unsigned int failed_jobs;
 	unsigned int done_jobs;
 	unsigned int lost_jobs, retries, kicks;
+	u64 us_flush, us_bin, us_render;	// summed over the last hundred jobs
+	ktime_t report_at;
 	u32 cs_seen;		// thread status bits of the running job
 
 	// the firmware mailbox, kept for power cycling a hung V3D
@@ -63,6 +66,17 @@ pd_vc4_dcache_flush(const void *va, size_t size)
 
 	for (; a < end; a += 64)
 		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
+// writes dirty lines back and keeps them, for what the V3D only reads
+static inline void
+pd_vc4_dcache_clean(const void *va, size_t size)
+{
+	uintptr_t a = (uintptr_t)va & ~(uintptr_t)63, end = (uintptr_t)va + size;
+
+	for (; a < end; a += 64)
+		__asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
 	__asm__ volatile("dsb sy" : : : "memory");
 }
 

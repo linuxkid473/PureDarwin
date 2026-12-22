@@ -76,6 +76,9 @@ bo_free(struct drm_gem_object *obj)
 		kfree(bo->validated_shader->uniform_addr_offsets);
 		kfree(bo->validated_shader);
 	}
+	// nothing of this buffer may be written back into the next one to use the memory
+	if (bo->mappable)
+		pd_vc4_dcache_flush(bo->base.vaddr, obj->size);
 	drm_gem_free_mmap_offset(obj);
 	drm_gem_object_release(obj);
 

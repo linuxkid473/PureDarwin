@@ -329,7 +329,8 @@ job_wait(struct pd_vc4_dev *v, u32 count_reg, u32 cs_reg, u32 ca_reg, u32 end, u
 		}
 		if (us > JOB_TIMEOUT_MS * 1000)
 			return -ETIMEDOUT;
-		if (us < 200)
+		// a sleep here overshoots a job that takes a few milliseconds, so those are spun on
+		if (us < 8000)
 			udelay(2);
 		else
 			usleep_range(50, 100);
@@ -340,6 +341,7 @@ static int
 job_run_once(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 {
 	unsigned int blocks_used = 0;
+	ktime_t start;
 	int error;
 
 	dsb_sy();		// the lists and buffers written through write-combining reach memory first
@@ -352,6 +354,7 @@ job_run_once(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	v3d_wr(v, V3D_BFC, 1);		// writing 1 clears the counts
 	v3d_wr(v, V3D_RFC, 1);
 
+	start = ktime_get();
 	if (exec->ct0ca != exec->ct0ea) {
 		v3d_wr(v, V3D_CT0CA, exec->ct0ca);
 		v3d_wr(v, V3D_CT0EA, exec->ct0ea);
@@ -361,6 +364,8 @@ job_run_once(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 			return error;
 		}
 	}
+	v->us_bin += ktime_us_delta(ktime_get(), start);
+	start = ktime_get();
 	v3d_wr(v, V3D_CT1CA, exec->ct1ca);
 	v3d_wr(v, V3D_CT1EA, exec->ct1ea);
 	error = job_wait(v, V3D_RFC, V3D_CT1CS, V3D_CT1CA, exec->ct1ea, &blocks_used);
@@ -368,6 +373,7 @@ job_run_once(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 		job_dump(v, "rendering failed");
 		return error;
 	}
+	v->us_render += ktime_us_delta(ktime_get(), start);
 	dsb_sy();
 	return 0;
 }
@@ -394,5 +400,14 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	if (v->done_jobs <= 8 || (v->done_jobs + v->lost_jobs) % 100 == 0)
 		dev_info(&v->pdev->dev, "vc4: %u jobs done, %u lost, %u retries, %u restarts of a halted thread, status 0x%x\n",
 		    v->done_jobs, v->lost_jobs, v->retries, v->kicks, v->cs_seen);
+	if ((v->done_jobs + v->lost_jobs) % 100 == 0) {
+		u64 wall = ktime_us_delta(ktime_get(), v->report_at);
+
+		dev_info(&v->pdev->dev, "vc4: per job, us: flush %llu, bin %llu, render %llu, all else %llu\n",
+		    v->us_flush / 100, v->us_bin / 100, v->us_render / 100,
+		    (wall - v->us_flush - v->us_bin - v->us_render) / 100);
+		v->us_flush = v->us_bin = v->us_render = 0;
+		v->report_at = ktime_get();
+	}
 	return error;
 }

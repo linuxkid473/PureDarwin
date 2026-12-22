@@ -247,17 +247,40 @@ job_put_bos(struct vc4_exec_info *exec)
 }
 
 // The V3D does not snoop the CPU caches, and the mappings asked for as write-combined cannot be relied on to stay out
-// of them. Everything a job touches is cleaned to memory before it runs, and dropped from the caches after it, so that
-// neither side reads the other's old bytes. Jobs run inside this ioctl, so nobody is using the buffers meanwhile.
-static void
-job_flush_bos(struct vc4_exec_info *exec)
+// of them. What a job reads is cleaned to memory before it runs; what it writes is also dropped from the caches, before
+// so that nothing dirty lands on it later and after so that the CPU reads the new bytes. Shaders were cleaned when
+// made, and nothing but the V3D touches the tile memory. Jobs run inside this ioctl, so nobody is using the buffers.
+static bool
+job_writes(const struct vc4_exec_info *exec, u32 index)
 {
+	const struct drm_vc4_submit_cl *args = exec->args;
+
+	return index == args->color_write.hindex || index == args->zs_write.hindex ||
+	    index == args->msaa_color_write.hindex || index == args->msaa_zs_write.hindex;
+}
+
+static void
+job_flush_bos(struct pd_vc4_dev *v, struct vc4_exec_info *exec, bool after)
+{
+	const ktime_t start = ktime_get();
 	struct drm_vc4_bo *bo;
 
-	list_for_each_entry(bo, &exec->unref_list, unref_head)
-		pd_vc4_dcache_flush(bo->base.vaddr, bo->base.base.size);
-	for (u32 i = 0; i < exec->bo_count; i++)
-		pd_vc4_dcache_flush(exec->bo[i]->vaddr, exec->bo[i]->base.size);
+	// the job's own lists, written by this driver
+	if (!after)
+		list_for_each_entry(bo, &exec->unref_list, unref_head)
+			if (&bo->base != exec->tile_bo)
+				pd_vc4_dcache_clean(bo->base.vaddr, bo->base.base.size);
+	for (u32 i = 0; i < exec->bo_count; i++) {
+		struct drm_gem_cma_object *obj = exec->bo[i];
+
+		if (to_vc4_bo(&obj->base)->validated_shader != NULL)
+			continue;
+		if (job_writes(exec, i))
+			pd_vc4_dcache_flush(obj->vaddr, obj->base.size);
+		else if (!after)
+			pd_vc4_dcache_clean(obj->vaddr, obj->base.size);
+	}
+	v->us_flush += ktime_us_delta(ktime_get(), start);
 }
 
 static int
@@ -286,9 +309,9 @@ submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
 		if (error > 0)		// copy_from_user's count of bytes it left
 			error = -EFAULT;
 		if (error == 0) {
-			job_flush_bos(&exec);
+			job_flush_bos(v, &exec, false);
 			error = pd_vc4_hw_run(v, &exec);
-			job_flush_bos(&exec);
+			job_flush_bos(v, &exec, true);
 		}
 	}
 	job_put_bos(&exec);
