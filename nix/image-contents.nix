@@ -918,7 +918,9 @@ let
         ++ argonDesktopSc8280xpArm64Packages
         ++ lib.optional (a690GlArm64Bundle != null) a690GlArm64Bundle
         # its neuswc.env composites on the VideoCore IV through PDDRMvc4
-        ++ lib.optional (vc4GlArm64Bundle != null) vc4GlArm64Bundle;
+        ++ lib.optional (vc4GlArm64Bundle != null) vc4GlArm64Bundle
+        # dhcp on the LAN9514 (PDDwcOtg's Ethernet) once it is named en0: the sun50i job, which only says en0
+        ++ lib.optional (sun50iDhcpArm64Bundle != null) sun50iDhcpArm64Bundle;
       # just the userland closure, to build it without assembling the image
       piDesktopUserland = pkgs.linkFarmFromDrvs "puredarwin-pi3-desktop-userland"
         (lib.filter lib.isDerivation piDesktopExtraPackages);

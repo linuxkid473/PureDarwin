@@ -16,10 +16,19 @@
 #include <stdint.h>
 
 class PDDwcOtgHIDNub;
+class PDDwcOtgNet;
 
 #define PD_DWC_MAX_DEVICES   12
 #define PD_DWC_MAX_HID       6
 #define PD_DWC_MAX_HUB_PORTS 8
+
+// the DMA buffer set: control and HID below 0x4000 (PDDwcOtg.cpp), Ethernet above
+static const uint32_t kOffNetTx  = 0x4000;
+static const uint32_t kOffNetRx  = 0x5000;
+static const uint32_t kNetRxSize = 0x5000;
+static const uint32_t kDmaSize   = kOffNetRx + kNetRxSize;
+
+enum { kTypeControl = 0, kTypeIsoc = 1, kTypeBulk = 2, kTypeInterrupt = 3 };
 
 enum PDDwcSpeed { kPDSpeedHigh = 0, kPDSpeedFull = 1, kPDSpeedLow = 2 };
 
@@ -53,6 +62,19 @@ struct PDDwcHidPipe {
 	PDDwcOtgHIDNub *nub;
 };
 
+// the LAN9514's Ethernet function, run from the same thread
+struct PDDwcNet {
+	PDDwcDevice *dev;        // NULL: none
+	PDDwcOtgNet *nub;
+	uint8_t      epIn, epOut, pidIn, pidOut;
+	uint16_t     mpsIn, mpsOut;
+	uint32_t     macCsr;
+	bool         rxActive, txActive, txZlp, linkUp;
+	uint32_t     rxLen, txLen;
+	uint64_t     rxSince, txSince, nextLinkMs;
+	uint8_t      errors;
+};
+
 class PDDwcOtg : public IOService
 {
 	OSDeclareDefaultStructors(PDDwcOtg)
@@ -77,6 +99,8 @@ private:
 	// controller
 	bool mapAll(IOService *provider);
 	bool powerOnUsb(void);
+	bool mailbox(void);
+	bool boardMac(uint8_t *mac);
 	bool initCore(void);
 	bool flushFifos(void);
 	void haltChannel(unsigned ch);
@@ -110,6 +134,20 @@ private:
 	void pollRoot(void);
 	void pollPipes(void);
 
+	// PDDwcOtgLan.cpp
+	bool configureNet(PDDwcDevice *d, const uint8_t *cfg, uint16_t cfgLen);
+	void removeNet(void);
+	bool pollNet(void);
+	bool lanInit(const uint8_t *mac);
+	bool lanRead(uint16_t reg, uint32_t *val);
+	bool lanWrite(uint16_t reg, uint32_t val);
+	bool lanWaitClear(uint16_t reg, uint32_t bits);
+	bool phyRead(unsigned reg, uint16_t *val);
+	bool phyWrite(unsigned reg, uint16_t val);
+	void lanCheckLink(void);
+	void lanReceive(const uint8_t *buf, uint32_t len);
+	void startBulk(unsigned ch, bool in, uint32_t len);
+
 	IOMemoryMap            *fRegMap;
 	volatile uint8_t       *fRegs;
 	IOMemoryMap            *fMboxMap;
@@ -118,6 +156,7 @@ private:
 	uint8_t                *fDmaVirt;
 	uint32_t                fDmaPhys;
 
+	PDDwcNet                fNet;
 	PDDwcDevice             fDev[PD_DWC_MAX_DEVICES];
 	PDDwcHidPipe            fPipe[PD_DWC_MAX_HID];
 	PDDwcDevice            *fRootDev;

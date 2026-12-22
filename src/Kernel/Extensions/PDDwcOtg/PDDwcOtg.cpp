@@ -26,13 +26,10 @@ static const uint32_t kMboxPhys  = 0x3F00B880;   // VideoCore mailbox 0 (bus 0x7
 static const uint32_t kMboxSize  = 0x40;
 
 // layout of the uncached DMA page set (16 KiB, below 1 GiB)
-static const uint32_t kDmaSize   = 0x4000;
 static const uint32_t kOffSetup  = 0x000;        // 8 byte setup packet
 static const uint32_t kOffCtl    = 0x040;        // control data stage, 0x400 bytes
 static const uint32_t kOffPipe   = 0x800;        // interrupt-IN buffers, 0x40 each
 static const uint32_t kOffMbox   = 0xC00;        // mailbox property message, 16-byte aligned
-
-enum { kTypeControl = 0, kTypeIsoc = 1, kTypeBulk = 2, kTypeInterrupt = 3 };
 
 #define PD_LOG(...) IOLog("PDDwcOtg: " __VA_ARGS__)
 
@@ -163,6 +160,7 @@ PDDwcOtg::threadMain(void)
 	fLastHcint = 0;
 	fTimeouts = 0;
 	fPipeErrors = 0;
+	bzero(&fNet, sizeof(fNet));
 
 	if (!powerOnUsb())
 		PD_LOG("the firmware did not confirm the USB power-on, going on\n");
@@ -175,6 +173,7 @@ PDDwcOtg::threadMain(void)
 	for (;;) {
 		pollRoot();
 		pollPipes();
+		bool moving = pollNet();
 		uint64_t now = nowMs();
 		if (now >= fNextHubPollMs) {
 			for (unsigned i = 0; i < PD_DWC_MAX_DEVICES; i++) {
@@ -187,7 +186,10 @@ PDDwcOtg::threadMain(void)
 			logStatus();
 			fNextStatusMs = nowMs() + 5000;
 		}
-		sleepMs(1);
+		if (moving)
+			IODelay(30);
+		else
+			sleepMs(1);
 	}
 }
 
@@ -214,23 +216,15 @@ PDDwcOtg::logStatus(void)
 
 // The USB block is powered through the VideoCore: property tag 0x28001 SET_POWER_STATE, device id 3 (USB HCD),
 // state bit 0 = on, bit 1 = wait for it (Raspberry Pi firmware wiki, "Mailbox property interface").
+// sends the property message at kOffMbox and waits for the answer
 bool
-PDDwcOtg::powerOnUsb(void)
+PDDwcOtg::mailbox(void)
 {
 	volatile uint32_t *m = (volatile uint32_t *)(fDmaVirt + kOffMbox);
 	const uint32_t msg = (busAddr(kOffMbox) & ~0xFU) | 8;   // channel 8: ARM to VC property tags
 	uint64_t t0;
 
-	m[0] = 8 * 4;
-	m[1] = 0;
-	m[2] = 0x00028001;
-	m[3] = 8;
-	m[4] = 8;
-	m[5] = 3;
-	m[6] = 3;
-	m[7] = 0;
 	dmaBarrier();
-
 	t0 = nowMs();
 	while (*(volatile uint32_t *)(fMbox + 0x18) & 0x80000000U) {          // status: FULL
 		if (nowMs() - t0 > 100)
@@ -244,7 +238,7 @@ PDDwcOtg::powerOnUsb(void)
 	t0 = nowMs();
 	while (*(volatile uint32_t *)&m[1] == 0) {
 		if (nowMs() - t0 > 3000) {
-			PD_LOG("no USB power-on answer after 3000 ms\n");
+			PD_LOG("no mailbox answer after 3000 ms\n");
 			return false;
 		}
 		IODelay(100);
@@ -257,10 +251,51 @@ PDDwcOtg::powerOnUsb(void)
 		}
 		IODelay(10);
 	}
-	PD_LOG("USB power-on took %llu ms\n", nowMs() - t0);
 	dmaBarrier();
-	PD_LOG("USB power-on: response 0x%x, state 0x%x\n", m[1], m[6]);
-	return m[1] == 0x80000000U && (m[6] & 1);
+	return m[1] == 0x80000000U;
+}
+
+bool
+PDDwcOtg::powerOnUsb(void)
+{
+	volatile uint32_t *m = (volatile uint32_t *)(fDmaVirt + kOffMbox);
+	const uint64_t t0 = nowMs();
+
+	m[0] = 8 * 4;
+	m[1] = 0;
+	m[2] = 0x00028001;
+	m[3] = 8;
+	m[4] = 8;
+	m[5] = 3;
+	m[6] = 3;
+	m[7] = 0;
+	bool ok = mailbox();
+	PD_LOG("USB power-on took %llu ms: response 0x%x, state 0x%x\n", nowMs() - t0, m[1], m[6]);
+	return ok && (m[6] & 1);
+}
+
+// tag 0x00010003, "get board MAC address": the Pi's Ethernet has no EEPROM of its own
+bool
+PDDwcOtg::boardMac(uint8_t *mac)
+{
+	volatile uint32_t *m = (volatile uint32_t *)(fDmaVirt + kOffMbox);
+
+	m[0] = 8 * 4;
+	m[1] = 0;
+	m[2] = 0x00010003;
+	m[3] = 8;
+	m[4] = 0;
+	m[5] = 0;
+	m[6] = 0;
+	m[7] = 0;
+	if (!mailbox() || (m[5] == 0 && (m[6] & 0xFFFF) == 0))
+		return false;
+	uint32_t lo = m[5], hi = m[6];
+	for (unsigned i = 0; i < 4; i++)
+		mac[i] = (uint8_t)(lo >> (8 * i));
+	mac[4] = (uint8_t)hi;
+	mac[5] = (uint8_t)(hi >> 8);
+	return true;
 }
 
 void
@@ -659,6 +694,8 @@ PDDwcOtg::removeDevice(PDDwcDevice *d)
 {
 	if (d == NULL || !d->used)
 		return;
+	if (fNet.dev == d)
+		removeNet();
 	if (d->isHub) {
 		for (unsigned p = 1; p <= d->nPorts && p <= PD_DWC_MAX_HUB_PORTS; p++) {
 			if (d->portState[p]) {
@@ -754,7 +791,10 @@ PDDwcOtg::enumerate(uint8_t speed, PDDwcDevice *parent, uint8_t parentPort)
 		if (cfg[o + 1] == 4 && cfg[o] >= 9 && cfg[o + 5] == 3)
 			hid = true;
 	}
-	if (hid) {
+	if (d->vid == 0x0424 && d->pid == 0xec00) {
+		if (control(d, 0x00, 9, cfg[5], 0, 0, NULL))
+			configureNet(d, cfg, total);
+	} else if (hid) {
 		if (control(d, 0x00, 9, cfg[5], 0, 0, NULL))
 			configureHid(d, cfg, total);
 	} else {

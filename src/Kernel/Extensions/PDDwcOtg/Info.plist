@@ -49,9 +49,22 @@
 			<key>IOProviderClass</key>
 			<string>PDDwcOtgHIDNub</string>
 		</dict>
+		<key>PDDwcOtgEthernet</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.puredarwin.driver.PDDwcOtg</string>
+			<key>IOClass</key>
+			<string>PDDwcOtgEthernet</string>
+			<key>IOProviderClass</key>
+			<string>PDDwcOtgNet</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>3.4</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>8.0.0</string>
 		<key>com.apple.iokit.IOHIDFamily</key>
 		<string>1.5.2</string>
 		<key>com.apple.kpi.iokit</key>
