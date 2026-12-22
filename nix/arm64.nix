@@ -854,6 +854,8 @@ EOF
     echo "== cores: $(sysctl -n hw.ncpu)"
     EOF
     chmod +x $out/usr/bin/gpuinfo
+    # xnu makes its swap files here, as it needs them
+    mkdir -p $out/System/Volumes/VM
     # the pi boots to the text console, the desktop starts when asked for
     touch $out/etc/pd-boot-to-console
     cat > $out/usr/bin/desktop <<'EOF'
