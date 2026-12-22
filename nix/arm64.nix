@@ -394,6 +394,12 @@ let
     withX11 = false;
     libdrmAmdgpu = libdrmDriArm64Build;
   };
+  # gallium vc4 for the raspberry pi 3b's videocore iv on PDDRMvc4
+  mesaVc4Arm64Build = mesaArm64Build.override {
+    withVc4Drm = true;
+    withX11 = false;
+    libdrmAmdgpu = libdrmDriArm64Build;
+  };
   mesaAsahiNativeTools = pkgs.callPackage ./pkgs/mesa/mesa-pvr-native-tools.nix {
     inherit (mesaArm64Build) src version;
     driver = "asahi";
@@ -2739,6 +2745,7 @@ in
     mesaMsmArm64Build
     mesaPanfrostNativeTools
     mesaPanfrostArm64Build
+    mesaVc4Arm64Build
     pdgltriPanfrostArm64Build
     pdglspinPanfrostArm64Build
     sun50iGlRootArm64Bundle

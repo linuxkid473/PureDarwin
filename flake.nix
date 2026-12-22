@@ -1221,6 +1221,7 @@
             mesaMsmArm64Build
             mesaPanfrostNativeTools
             mesaPanfrostArm64Build
+            mesaVc4Arm64Build
             pdgltriPanfrostArm64Build
             pdglspinPanfrostArm64Build
             sun50iGlRootArm64Bundle
@@ -2290,6 +2291,7 @@
             argon-desktop-msm-arm64 = argonDesktopMsmArm64Bundle;
             pdgltri-msm-arm64 = pdgltriMsmArm64Build;
             mesa-panfrost-arm64 = mesaPanfrostArm64Build;
+            mesa-vc4-arm64 = mesaVc4Arm64Build;
             pdgltri-panfrost-arm64 = pdgltriPanfrostArm64Build;
             mesa-nouveau-arm64 = mesaNouveauArm64Build;
             pdgltri-nouveau-arm64 = pdgltriNouveauArm64Build;

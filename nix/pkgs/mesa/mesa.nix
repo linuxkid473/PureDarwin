@@ -53,6 +53,8 @@
 # gallium panfrost on PDDRMpanfrost through /dev/dri (mali bifrost), its precompiled kernels
 # built with the host's mesa_clc and panfrost_compile
 , withPanfrostDrm ? false
+# gallium vc4 on PDDRMvc4 through /dev/dri (videocore iv, raspberry pi 3), gl 2.1 and gles 2.0
+, withVc4Drm ? false
 # gallium nouveau on the nouveau kernel driver through /dev/dri, next to the amdgpu and intel drivers
 , withNouveauDrm ? false
 # virgl next to the drm drivers
@@ -75,7 +77,7 @@ let
   pythonEnv = python3.withPackages (ps: [ ps.mako ps.pyyaml ps.setuptools ]);
 
   # /dev/dri drivers: Darwin is a drm system, libdrm comes from PD's /dev/dri build
-  drm = withAmdgpuDrm || withMsmDrm || withNouveauDrm || withAsahiDrm || withPanfrostDrm;
+  drm = withAmdgpuDrm || withMsmDrm || withNouveauDrm || withAsahiDrm || withPanfrostDrm || withVc4Drm;
   virgl = withVirgl || !drm;
 
   depIncludes = lib.optionals withAmdgpuDrm [
@@ -113,7 +115,7 @@ let
     + lib.optionalString withAmdgpuDrm ":${libelf}/usr/lib/pkgconfig";
 in
 stdenv.mkDerivation rec {
-  pname = "puredarwin-mesa${lib.optionalString (!withX11) "-nox"}${lib.optionalString withAmdgpuDrm "-amdgpu"}${lib.optionalString withIntelDrm "-intel"}${lib.optionalString withNouveauDrm "-nouveau"}${lib.optionalString withMsmDrm "-msm"}${lib.optionalString withAsahiDrm "-asahi"}${lib.optionalString withPanfrostDrm "-panfrost"}${lib.optionalString (withVirgl && drm) "-virgl"}";
+  pname = "puredarwin-mesa${lib.optionalString (!withX11) "-nox"}${lib.optionalString withAmdgpuDrm "-amdgpu"}${lib.optionalString withIntelDrm "-intel"}${lib.optionalString withNouveauDrm "-nouveau"}${lib.optionalString withMsmDrm "-msm"}${lib.optionalString withAsahiDrm "-asahi"}${lib.optionalString withPanfrostDrm "-panfrost"}${lib.optionalString withVc4Drm "-vc4"}${lib.optionalString (withVirgl && drm) "-virgl"}";
   version = "26.1.6";
 
   # archive.mesa3d.org and the rest of freedesktop have been unreachable, so
@@ -615,7 +617,7 @@ EOF
       --libdir=lib \
       --buildtype=release \
       -Ddefault_library=shared \
-      -Dgallium-drivers=${if withAsahiDrm then "llvmpipe,softpipe,asahi,zink" else if withPanfrostDrm then "llvmpipe,softpipe,panfrost" else if withMsmDrm then "llvmpipe,softpipe,freedreno" else if withNouveauDrm && !withAmdgpuDrm then "llvmpipe,softpipe,nouveau" else if withAmdgpuDrm then "llvmpipe,softpipe,radeonsi,r600,zink${lib.optionalString withIntelDrm ",crocus,iris"}${lib.optionalString withNouveauDrm ",nouveau"}${lib.optionalString withVirgl ",virgl"}" else "llvmpipe,softpipe,virgl,zink"} \
+      -Dgallium-drivers=${if withAsahiDrm then "llvmpipe,softpipe,asahi,zink" else if withPanfrostDrm then "llvmpipe,softpipe,panfrost" else if withVc4Drm then "llvmpipe,softpipe,vc4" else if withMsmDrm then "llvmpipe,softpipe,freedreno" else if withNouveauDrm && !withAmdgpuDrm then "llvmpipe,softpipe,nouveau" else if withAmdgpuDrm then "llvmpipe,softpipe,radeonsi,r600,zink${lib.optionalString withIntelDrm ",crocus,iris"}${lib.optionalString withNouveauDrm ",nouveau"}${lib.optionalString withVirgl ",virgl"}" else "llvmpipe,softpipe,virgl,zink"} \
       -Dvulkan-drivers=${if withAmdgpuDrm then "swrast,amd${lib.optionalString withIntelDrm ",intel"}" else if withAsahiDrm then "swrast,asahi" else if withMsmDrm then "swrast,freedreno" else "swrast"} \
       ${lib.optionalString withMsmDrm "-Dfreedreno-kmds=msm"} \
       ${lib.optionalString withAmdgpuDrm "-Damd-use-llvm=false"} \
