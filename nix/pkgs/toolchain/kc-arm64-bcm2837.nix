@@ -51,6 +51,7 @@ stdenv.mkDerivation {
       -kext "$KEXTS/Sandbox.kext" \
       -kext "$KEXTS/IOHIDFamily.kext" \
       -kext "$KEXTS/PDSerialHID.kext" \
+      -kext "$KEXTS/IONetworkingFamily.kext" \
       -kext "$KEXTS/PDDwcOtg.kext" \
       -kext "$KEXTS/PDArmPlatformExpert.kext" \
       -kext "$KEXTS/IOStorageFamily.kext" \
