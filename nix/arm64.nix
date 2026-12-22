@@ -822,6 +822,37 @@ EOF
     [ $missing = 0 ]
     du -sh $out
   '';
+  # the raspberry pi 3b's gl on PDDRMvc4: the vc4 mesa beside the image's own, for the compositor to load
+  # first. neuswc.env picks it at boot; argon_gfx=cpu in the boot-args composites on the cpu instead
+  pdgltriVc4Arm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVc4Arm64Build; };
+  vc4GlArm64Bundle = pkgs.runCommand "puredarwin-vc4-gl-arm64" { } ''
+    mkdir -p $out/usr/lib/pd-vc4-mesa $out/usr/sbin $out/usr/bin $out/etc
+    cp -P ${mesaVc4Arm64Build}/usr/lib/libEGL*.dylib ${mesaVc4Arm64Build}/usr/lib/libGL*.dylib \
+      ${mesaVc4Arm64Build}/usr/lib/libgallium*.dylib $out/usr/lib/pd-vc4-mesa/
+    cp ${pdgltriVc4Arm64Build}/usr/sbin/pdgltri $out/usr/sbin/pdgltri-vc4
+    cat > $out/etc/neuswc.env <<'EOF'
+    args=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n')
+    gfx=$(echo "$args" | sed -n 's/^argon_gfx=//p')
+    stats=$(echo "$args" | grep -qx argon_stats=1 && echo ARGON_GFX_STATS=1)
+    if [ -e /dev/dri/renderD128 ] && [ "$gfx" != cpu ]; then
+    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $stats"
+    else
+    	NEUSWC_ENV="ARGON_GFX=cpu"
+    fi
+    NEUSWC_LOG=/var/log/neuswc.log
+    EOF
+    cat > $out/usr/bin/gpuinfo <<'EOF'
+    #!/bin/sh
+    echo "== render node"
+    ls /dev/dri 2>&1
+    echo "== compositor"
+    grep -E '^(neuswc|neuwld):' /var/log/neuswc.log 2>/dev/null | tail -12
+    echo "== kernel"
+    dmesg | grep -E 'vc4|PDDRMvc4' | tail -12
+    echo "== cores: $(sysctl -n hw.ncpu)"
+    EOF
+    chmod +x $out/usr/bin/gpuinfo
+  '';
   # vulkaninfo with no window system, on the loader without x11
   vulkanToolsNoxArm64Build = mkArm64Build ./pkgs/mesa/vulkan-tools.nix {
     nativeMesonTools = nativeMesonToolsDir;
@@ -2746,6 +2777,7 @@ in
     mesaPanfrostNativeTools
     mesaPanfrostArm64Build
     mesaVc4Arm64Build
+    vc4GlArm64Bundle
     pdgltriPanfrostArm64Build
     pdglspinPanfrostArm64Build
     sun50iGlRootArm64Bundle

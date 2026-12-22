@@ -64,6 +64,7 @@
 , tx1GlRootArm64Bundle ? null
 , tx1DesktopArm64Bundle ? null
 , a690GlArm64Bundle ? null
+, vc4GlArm64Bundle ? null
 , a690VkArm64Bundle ? null
 , vulkanCtsArm64Build ? null
 , a690CtsArm64Bundle ? null
@@ -908,15 +909,16 @@ let
         boardDtb = yogaDtb;
         bootArgs = "debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0";
       };
-      # Raspberry Pi 3B desktop: the Yoga recipe's userland. neuswc composites on the CPU into IOGOPFramebuffer
-      # (NEUSWC_ENV ARGON_GFX=cpu) and libGL from the msm Mesa bundle draws with llvmpipe, as on the x13s
-      # while it has no GPU driver. Root is an ext4 volume the kernel finds by boot-uuid.
+      # Raspberry Pi 3B desktop: the Yoga recipe's userland. neuswc composites with gl on the VideoCore IV
+      # (vc4GlArm64Bundle, pdvc4=1) and reads the frames back into IOGOPFramebuffer; the apps' libGL is the
+      # msm Mesa bundle's llvmpipe. Root is an ext4 volume the kernel finds by boot-uuid.
       piDesktopExtraPackages = imageExtraPackagesArm64Configd
         ++ lib.optional (sudoArm64Build != null) sudoArm64Build
         ++ imageExtraPackagesArm64Sc8280xp
         ++ argonDesktopSc8280xpArm64Packages
         ++ lib.optional (a690GlArm64Bundle != null) a690GlArm64Bundle
-        ++ [ yogaNeuswcEnv ];
+        # its neuswc.env composites on the VideoCore IV through PDDRMvc4
+        ++ lib.optional (vc4GlArm64Bundle != null) vc4GlArm64Bundle;
       # just the userland closure, to build it without assembling the image
       piDesktopUserland = pkgs.linkFarmFromDrvs "puredarwin-pi3-desktop-userland"
         (lib.filter lib.isDerivation piDesktopExtraPackages);
@@ -931,7 +933,7 @@ let
         rootMB = 4096;
         inherit rootUUID;
         imageFileName = "puredarwin-arm64-bcm2837-desktop.img";
-        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 cpus=1 vm_compression_limit=65536 use_contiguous_hint=0";
+        bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0 pdvc4=1";
       };
       kcArm64Sdm670Build = boardKc "sdm670" kernelArm64Sdm670Build { };
       imageExtraPackages = lib.attrValues imageExtraPackageSet;

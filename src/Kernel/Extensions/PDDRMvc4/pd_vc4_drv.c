@@ -60,7 +60,7 @@ create_bo(struct drm_device *drm, void *data, struct drm_file *file)
 
 	if (args->flags != 0)
 		return -EINVAL;
-	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, true);
+	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, true, true);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 	return handle_new(file, bo, &args->handle);
@@ -76,7 +76,7 @@ create_shader_bo(struct drm_device *drm, void *data, struct drm_file *file)
 	if (args->flags != 0 || args->pad != 0 || args->size == 0 || args->size > SHADER_MAX_BYTES ||
 	    (args->size & 7) != 0)
 		return -EINVAL;
-	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, false);
+	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, false, true);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 	if (copy_from_user(bo->base.vaddr, (const void __user *)(uintptr_t)args->data, args->size) != 0)
@@ -327,12 +327,11 @@ pd_vc4_probe(struct platform_device *pdev)
 	v->pdev = pdev;
 	mutex_init(&v->job_lock);
 	mutex_init(&v->bo_lock);
-	INIT_LIST_HEAD(&v->bo_cache);
 	platform_set_drvdata(pdev, v);
 	v->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(v->regs))
 		return PTR_ERR(v->regs);
-	if ((error = pd_vc4_hw_init(v)) != 0)
+	if ((error = pd_vc4_hw_init(v)) != 0 || (error = pd_vc4_pool_init(v)) != 0)
 		return error;
 	pd_vc4_mmap_register();
 	if ((error = drm_dev_register(&v->drm, 0)) != 0) {

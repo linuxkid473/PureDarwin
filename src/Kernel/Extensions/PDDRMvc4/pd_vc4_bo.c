@@ -1,5 +1,5 @@
-// pd_vc4_bo.c - buffer objects: one contiguous write-combined run each (the V3D has no MMU), a cache of freed ones,
-// and the /dev/dri mmap
+// pd_vc4_bo.c - buffer objects: contiguous runs (the V3D has no MMU) out of a write-combined region reserved at
+// attach, and the /dev/dri mmap
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
 
 #include <linux/fs.h>
@@ -13,25 +13,53 @@
 extern int (*pd_drm_mmap_pages)(struct linux_file *filp, off_t offset, size_t size, int prot,
     uint32_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg);
 
-// freed buffers kept for reuse: contiguous memory is slow to get and fragments
-#define CACHE_MAX_BYTES		(48 * 1024 * 1024)
-#define CACHE_MAX_BO		(12 * 1024 * 1024)
+// Every buffer comes out of one contiguous region taken while the driver attaches: an hour, or a minute, into a
+// session xnu has no run of a screenful of free pages left to give.
+static const unsigned int pool_mb[] = { 128, 96, 64, 48 };
 
-static void
-bo_destroy(struct drm_vc4_bo *bo, size_t size)
+int
+pd_vc4_pool_init(struct pd_vc4_dev *v)
 {
-	pdos_free_contig(bo->base.vaddr, size);
-	kfree(bo);
+	for (unsigned int i = 0; i < ARRAY_SIZE(pool_mb); i++) {
+		size_t size = (size_t)pool_mb[i] << 20;
+		uint64_t phys = 0;
+
+		v->pool = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
+		if (v->pool == NULL)
+			continue;
+		v->pool_bus = (u32)phys | PD_VC4_BUS_UNCACHED;
+		v->pool_pages = size >> PAGE_SHIFT;
+		v->pool_map = kcalloc(BITS_TO_LONGS(v->pool_pages), sizeof(long), GFP_KERNEL);
+		if (v->pool_map == NULL)
+			return -ENOMEM;
+		dev_info(&v->pdev->dev, "vc4: %u MB of buffer memory at bus 0x%08x\n", pool_mb[i], v->pool_bus);
+		return 0;
+	}
+	dev_err(&v->pdev->dev, "vc4: no contiguous memory for buffers\n");
+	return -ENOMEM;
 }
 
-static void
-bo_cache_drop_oldest(struct pd_vc4_dev *v)
+// first fit, the caller holds bo_lock. Returns pool_pages when nothing fits
+static unsigned long
+pool_take(struct pd_vc4_dev *v, unsigned long npages)
 {
-	struct drm_vc4_bo *bo = list_first_entry(&v->bo_cache, struct drm_vc4_bo, unref_head);
+	unsigned long start = 0;
 
-	list_del(&bo->unref_head);
-	v->bo_cache_bytes -= bo->base.base.size;
-	bo_destroy(bo, bo->base.base.size);
+	for (;;) {
+		unsigned long end, used;
+
+		start = find_next_zero_bit(v->pool_map, v->pool_pages, start);
+		end = start + npages;
+		if (end > v->pool_pages)
+			return v->pool_pages;
+		used = find_next_bit(v->pool_map, end, start);
+		if (used >= end)
+			break;
+		start = used + 1;
+	}
+	for (unsigned long i = start; i < start + npages; i++)
+		__set_bit(i, v->pool_map);
+	return start;
 }
 
 static void
@@ -39,94 +67,57 @@ bo_free(struct drm_gem_object *obj)
 {
 	struct pd_vc4_dev *v = to_pd_vc4(obj->dev);
 	struct drm_vc4_bo *bo = to_vc4_bo(obj);
-	size_t size = obj->size;
+	unsigned long first = ((char *)bo->base.vaddr - (char *)v->pool) >> PAGE_SHIFT;
+	unsigned long npages = obj->size >> PAGE_SHIFT;
 
 	if (bo->validated_shader != NULL) {
 		kfree(bo->validated_shader->texture_samples);
 		kfree(bo->validated_shader->uniform_addr_offsets);
 		kfree(bo->validated_shader);
-		bo->validated_shader = NULL;
 	}
 	drm_gem_free_mmap_offset(obj);
 	drm_gem_object_release(obj);
 
-	if (size > CACHE_MAX_BO) {
-		bo_destroy(bo, size);
-		return;
-	}
 	mutex_lock(&v->bo_lock);
-	list_add_tail(&bo->unref_head, &v->bo_cache);
-	v->bo_cache_bytes += size;
-	while (v->bo_cache_bytes > CACHE_MAX_BYTES)
-		bo_cache_drop_oldest(v);
+	for (unsigned long i = first; i < first + npages; i++)
+		__clear_bit(i, v->pool_map);
 	mutex_unlock(&v->bo_lock);
+	kfree(bo);
 }
 
 static const struct drm_gem_object_funcs pd_vc4_bo_funcs = {
 	.free = bo_free,
 };
 
-static struct drm_vc4_bo *
-bo_cache_take(struct pd_vc4_dev *v, size_t size)
-{
-	struct drm_vc4_bo *bo;
-
-	mutex_lock(&v->bo_lock);
-	list_for_each_entry(bo, &v->bo_cache, unref_head) {
-		if (bo->base.base.size == size) {
-			list_del(&bo->unref_head);
-			v->bo_cache_bytes -= size;
-			mutex_unlock(&v->bo_lock);
-			return bo;
-		}
-	}
-	mutex_unlock(&v->bo_lock);
-	return NULL;
-}
-
-// a zeroed buffer holding one reference
+// a buffer holding one reference. One that user space can reach, or a shader, comes zeroed; the job's own lists
+// and tile memory are written by the driver or the V3D before they are read
 struct drm_vc4_bo *
-pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable)
+pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 {
 	struct drm_vc4_bo *bo;
-	uint64_t phys = 0;
-	void *vaddr;
-	u32 paddr;
+	unsigned long first;
 
 	if (size == 0 || size > 128 * 1024 * 1024)
 		return ERR_PTR(-EINVAL);
 	size = PAGE_ALIGN(size);
 
-	bo = bo_cache_take(v, size);
-	if (bo != NULL) {
-		// whoever had it before may be another process
-		vaddr = bo->base.vaddr;
-		paddr = bo->base.paddr;
-		memset(vaddr, 0, size);
-		memset(bo, 0, sizeof(*bo));
-	} else {
-		bo = kzalloc(sizeof(*bo), GFP_KERNEL);
-		if (bo == NULL)
-			return ERR_PTR(-ENOMEM);
-		vaddr = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
-		if (vaddr == NULL) {
-			mutex_lock(&v->bo_lock);
-			while (!list_empty(&v->bo_cache))
-				bo_cache_drop_oldest(v);
-			mutex_unlock(&v->bo_lock);
-			vaddr = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
-		}
-		if (vaddr == NULL) {
-			kfree(bo);
-			dev_warn(&v->pdev->dev, "no %zu contiguous bytes for a buffer\n", size);
-			return ERR_PTR(-ENOMEM);
-		}
-		paddr = (u32)phys | PD_VC4_BUS_UNCACHED;
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (bo == NULL)
+		return ERR_PTR(-ENOMEM);
+	mutex_lock(&v->bo_lock);
+	first = pool_take(v, size >> PAGE_SHIFT);
+	mutex_unlock(&v->bo_lock);
+	if (first == v->pool_pages) {
+		kfree(bo);
+		dev_warn_ratelimited(&v->pdev->dev, "vc4: buffer memory is full, no room for %zu bytes\n", size);
+		return ERR_PTR(-ENOMEM);
 	}
 
-	bo->base.vaddr = vaddr;
-	bo->base.paddr = paddr;
+	bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
+	bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
 	bo->mappable = mappable;
+	if (zero)
+		memset(bo->base.vaddr, 0, size);
 	INIT_LIST_HEAD(&bo->unref_head);
 	bo->base.base.funcs = &pd_vc4_bo_funcs;
 	drm_gem_private_object_init(&v->drm, &bo->base.base, size);
@@ -145,7 +136,7 @@ pd_vc4_bo_map_offset(struct drm_vc4_bo *bo)
 struct drm_gem_cma_object *
 drm_gem_cma_create(struct drm_device *dev, size_t size)
 {
-	struct drm_vc4_bo *bo = pd_vc4_bo_new(to_pd_vc4(dev), size, false);
+	struct drm_vc4_bo *bo = pd_vc4_bo_new(to_pd_vc4(dev), size, false, false);
 
 	return IS_ERR(bo) ? NULL : &bo->base;
 }

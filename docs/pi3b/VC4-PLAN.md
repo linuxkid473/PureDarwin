@@ -62,3 +62,10 @@ binner overflow memory, and V3D cache flushes.
 * Contiguous memory on 1 GB may fragment; a pool reserved at boot is likely needed.
 * The firmware mailbox has no lock between kexts and this adds a third user: add one in stage 2.
 * The build VM has about 20 GB free; stage 1 rebuilds Mesa.
+
+## Status, 2026-12-22
+
+Built, and run in QEMU with a stand-in V3D (it answers IDENT and finishes every list at once, drawing nothing): the driver
+attaches, reserves 128 MB of buffer memory, and neuswc's jobs from Mesa's vc4 pass the checks and are submitted. No job
+has run on a real V3D yet. On the board: `gpuinfo` prints the render node, the compositor's renderer and the driver's log
+lines. `argon_gfx=cpu` in the boot-args composites on the CPU instead.

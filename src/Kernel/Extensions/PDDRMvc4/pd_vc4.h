@@ -34,8 +34,10 @@ struct pd_vc4_dev {
 	u32 overflow_bus;
 
 	struct mutex bo_lock;
-	struct list_head bo_cache;
-	size_t bo_cache_bytes;
+	void *pool;
+	u32 pool_bus;
+	unsigned long pool_pages;
+	unsigned long *pool_map;
 };
 
 static inline struct pd_vc4_dev *
@@ -45,7 +47,8 @@ to_pd_vc4(struct drm_device *drm)
 }
 
 // pd_vc4_bo.c
-struct drm_vc4_bo *pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable);
+int pd_vc4_pool_init(struct pd_vc4_dev *v);
+struct drm_vc4_bo *pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero);
 int pd_vc4_bo_map_offset(struct drm_vc4_bo *bo);
 void pd_vc4_mmap_register(void);
 
