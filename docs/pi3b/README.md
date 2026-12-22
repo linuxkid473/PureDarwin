@@ -5,11 +5,41 @@ Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`.
 
 ## Status in one paragraph
 
-Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots in QEMU's emulated `raspi3b` **from an emulated SD card**
-(GPT, ext4 root found by `boot-uuid`) and runs the **Argon desktop** at 1920x1080: login window, menu bar, Dock and a Terminal
-window, with keyboard and mouse through the new in-tree DesignWare OTG USB host driver, on **four CPUs**. **None of it has run on a real
-Raspberry Pi.** "Done" in this project means seen working on real hardware, so everything below is partial: see
-[What is and is not verified](#what-is-and-is-not-verified).
+Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots on a **real Raspberry Pi 3B** from its SD card to the
+**Argon desktop**, with USB keyboard and mouse input (2026-12-22; one stuck-key bug, below). It was brought up in QEMU's `raspi3b` first; see
+[Real hardware](#real-hardware) for what was and was not checked on the board, and the sections below for the QEMU work.
+
+## Real hardware
+
+One Pi 3B, HDMI display, Logitech keyboard, a USB mouse, 64 GB card. Results are from the screen; no serial log was taken.
+
+**Seen working:** firmware and loader start, HDMI framebuffer (1080p, then 720p), SD card as root, Argon desktop, the
+LAN9514 hub (5 ports), keyboard and mouse behind it through split transactions. With `force_turbo=1`, 720p and `cpus=1`
+removed (all three changed together) the desktop went from unusably slow to "much more bearable".
+
+**Bugs found only on hardware, both fixed in `PDDwcOtg`:**
+
+* Panic in `bzero` (`DC ZVA`) on the DMA buffer, which was mapped Device (`kIOMapInhibitCache`). It is now write-combined
+  (Normal Non-Cacheable) with `dsb sy` barriers. QEMU does not raise this alignment fault.
+* No USB at all. The firmware needs about 540 ms to power the block up and the driver waited 200 ms, then programmed a
+  core the firmware was still setting up (`HCFG`/`GUSBCFG` changed afterwards, control transfers never halted). It now
+  watches the message buffer for up to 3 s (`PDBcm2835SD` shares the mailbox and can take the reply), leaves the FIFO
+  entry of others alone, and sets `HFIR` for a high-speed port. These changed in two steps together with retry and
+  logging, so the effect of the `HFIR` and `HCFG` changes alone was not isolated.
+
+**Known bug:** after typing a command in Terminal, Enter kept repeating with the keyboard untouched (seen once,
+2026-12-22). Suspected, not confirmed: a lost key-release report in the split interrupt transfers, where the start and
+complete splits are not scheduled by microframe. Keyboard input is therefore not reliable yet.
+
+**Boot path used:** not the pftf UEFI route. The Pi firmware loads the `pi3` loader as `kernel8.img` with the kernel
+collection and boot-args in an initrd, as QEMU `-kernel` does. `scripts/make-sdcard-boot.sh` builds such a card image (it
+is a cleaned-up form of the commands used; the script itself has not been run on hardware).
+
+**Debugging without a serial cable:** boot with a `boot-uuid=` that matches nothing. The kernel waits for root with the
+text console on screen, and `PDDwcOtg` prints a status line every 5 s until it has two HID interfaces (at most 60 lines).
+
+**Not checked on the board:** the core count actually running (`hw.ncpu`), stability over time, hot plug, the on-board
+Ethernet (found on USB, no driver), serial output, other boards, keyboards or cards.
 
 ## What was done
 
@@ -161,22 +191,16 @@ the generic code does, and timing under real contention (QEMU runs the four core
 
 ## What is and is not verified
 
-Verified **in QEMU only**: boot to shell (`uname -a`, `hw.ncpu` 1), serial and framebuffer consoles, 1920x1080 framebuffer,
+Verified in QEMU: boot to shell (`uname -a`, `hw.ncpu` 1), serial and framebuffer consoles, 1920x1080 framebuffer,
 timer interrupt routing, ramdisk root, mailbox USB power-on, root hub + hub + keyboard + mouse enumeration, report descriptors,
 typed text reaching the shell and the Argon login window and Terminal.app through the USB path, SD card identification and reads,
 GPT + ext4 root by UUID, launchd, loginwindow, neuswc CPU compositing, Dock, menu bar, Terminal.app. See `evidence/`.
 
 **Not verified / not done:**
 
-* Anything on a real Pi 3B. In particular **split transactions** (the LAN9514 hub is high-speed with the keyboard below it on a real
-  board; QEMU's dwc2 model has none), the USB PHY configuration (kept from the core's reset state; `GUSBCFG` is logged at boot so
-  a first run shows it), FIFO and AXI behaviour.
-* The SD card on real hardware: card timing, the GPIO 48-53 switch with real firmware defaults, the firmware's EMMC clock state when the
-  board did not boot from SD, high-capacity and UHS cards. Only 3.3 V default-speed is attempted.
-* The real boot path (firmware, then pftf UEFI, then `BOOTAA64.EFI`). Only QEMU's `-kernel` shortcut was run. The desktop image's
-  ESP has the generic arm64 loader; `image-arm64-bcm2837` is unchanged.
-* Memory and speed of the desktop on a 1 GB, 1.2 GHz Cortex-A53 with llvmpipe: not measured (QEMU's TCG is not a performance proxy).
-* Four CPUs on real hardware (see above), Cortex-A53 erratum 843419 (linker fix not applied), GPU acceleration (none: CPU compositing only), WiFi (shares the EMMC
+* Real-hardware gaps are listed under [Real hardware](#real-hardware).
+* Memory use and speed of the desktop on the board (llvmpipe, 1 GB): not measured.
+* Cortex-A53 erratum 843419 (linker fix not applied), GPU acceleration (none: CPU compositing only), WiFi (shares the EMMC
   controller), audio, a battery-backed clock (the guest clock starts at 1 Jan 1970/2026).
 * The ramdisk userland was not scanned for AES/SHA/PMULL instructions (the kernel collection was: none).
 * Remaining noise: `crashreporterd` is killed by an `EXC_GUARD` repeatedly during boot, `com.apple.trustd.agent` fails to bootstrap,

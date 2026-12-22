@@ -36,6 +36,13 @@ enum { kTypeControl = 0, kTypeIsoc = 1, kTypeBulk = 2, kTypeInterrupt = 3 };
 
 #define PD_LOG(...) IOLog("PDDwcOtg: " __VA_ARGS__)
 
+// the DMA buffer is Normal memory and the controller is outside the inner shareable domain
+static inline void
+dmaBarrier(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 uint64_t
 PDDwcOtg::nowMs(void)
 {
@@ -87,9 +94,11 @@ PDDwcOtg::mapAll(IOService *provider)
 		return false;
 	fMbox = (volatile uint8_t *)fMboxMap->getVirtualAddress();
 
-	// uncached and physically contiguous below 1 GiB: the controller reads and writes it by bus address
+	// uncached and physically contiguous below 1 GiB: the controller reads and writes it by bus address.
+	// Write-combine (Normal Non-Cacheable), not inhibit (Device): bzero's DC ZVA and unaligned memcpy
+	// take an alignment fault on Device memory (seen on a real Pi 3B; QEMU does not fault).
 	fDma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, kDmaSize, 0x3FFFC000ULL);
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, kDmaSize, 0x3FFFC000ULL);
 	if (fDma == NULL)
 		return false;
 	fDmaVirt = (uint8_t *)fDma->getBytesNoCopy();
@@ -148,6 +157,11 @@ PDDwcOtg::threadMain(void)
 	fRootConnected = false;
 	fNextAddr = 1;
 	fNextHubPollMs = 0;
+	fNextStatusMs = 0;
+	fStatusCount = 0;
+	fRootTries = 0;
+	fLastHcint = 0;
+	fTimeouts = 0;
 
 	if (!powerOnUsb())
 		PD_LOG("the firmware did not confirm the USB power-on, going on\n");
@@ -168,8 +182,29 @@ PDDwcOtg::threadMain(void)
 			}
 			fNextHubPollMs = nowMs() + 250;
 		}
+		if (nowMs() >= fNextStatusMs) {
+			logStatus();
+			fNextStatusMs = nowMs() + 5000;
+		}
 		sleepMs(1);
 	}
+}
+
+// one line every five seconds while no HID device has appeared, so a real board's screen shows where it stopped
+void
+PDDwcOtg::logStatus(void)
+{
+	unsigned devs = 0, hids = 0;
+
+	for (unsigned i = 0; i < PD_DWC_MAX_DEVICES; i++)
+		devs += fDev[i].used ? 1 : 0;
+	for (unsigned i = 0; i < PD_DWC_MAX_HID; i++)
+		hids += fPipe[i].used ? 1 : 0;
+	if (hids >= 2 || fStatusCount >= 60)
+		return;
+	fStatusCount++;
+	PD_LOG("status: HPRT 0x%x HFIR 0x%x HCFG 0x%x GUSBCFG 0x%x devices %u hid %u last HCINT 0x%x timeouts %u\n",
+	    rd(DOTG_HPRT), rd(DOTG_HFIR), rd(DOTG_HCFG), rd(DOTG_GUSBCFG), devs, hids, fLastHcint, fTimeouts);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -193,7 +228,7 @@ PDDwcOtg::powerOnUsb(void)
 	m[5] = 3;
 	m[6] = 3;
 	m[7] = 0;
-	OSMemoryBarrier();
+	dmaBarrier();
 
 	t0 = nowMs();
 	while (*(volatile uint32_t *)(fMbox + 0x18) & 0x80000000U) {          // status: FULL
@@ -202,17 +237,27 @@ PDDwcOtg::powerOnUsb(void)
 		IODelay(10);
 	}
 	*(volatile uint32_t *)(fMbox + 0x20) = msg;                            // write
+	// The firmware writes its answer into the buffer. Watch that, not only the reply FIFO: PDBcm2835SD uses the same
+	// mailbox and can take our reply. Powering USB up takes a real Pi more than 200 ms, and the firmware sets up the
+	// core while it does, so the core must not be touched before the answer is there (seen on a Pi 3B).
 	t0 = nowMs();
-	for (;;) {
-		if (!(*(volatile uint32_t *)(fMbox + 0x18) & 0x40000000U)) {       // status: not EMPTY
-			if (*(volatile uint32_t *)(fMbox + 0x00) == msg)               // read
-				break;
-		}
-		if (nowMs() - t0 > 200)
+	while (*(volatile uint32_t *)&m[1] == 0) {
+		if (nowMs() - t0 > 3000) {
+			PD_LOG("no USB power-on answer after 3000 ms\n");
 			return false;
+		}
+		IODelay(100);
+	}
+	// take the reply out of the FIFO only if it is ours (0x10 is the non-destructive peek register)
+	for (unsigned i = 0; i < 100; i++) {
+		if (!(*(volatile uint32_t *)(fMbox + 0x18) & 0x40000000U) && *(volatile uint32_t *)(fMbox + 0x10) == msg) {
+			(void)*(volatile uint32_t *)(fMbox + 0x00);
+			break;
+		}
 		IODelay(10);
 	}
-	OSMemoryBarrier();
+	PD_LOG("USB power-on took %llu ms\n", nowMs() - t0);
+	dmaBarrier();
 	PD_LOG("USB power-on: response 0x%x, state 0x%x\n", m[1], m[6]);
 	return m[1] == 0x80000000U && (m[6] & 1);
 }
@@ -293,10 +338,9 @@ PDDwcOtg::initCore(void)
 	wr(DOTG_HPTXFSIZ, (0x200U << 16) | 0x600U);
 	flushFifos();
 
-	// 48 MHz FS/LS PHY clock select as FreeBSD does for this core, FS/LS-only support off (the PHY is high speed)
+	// the PHY is high speed: 30/60 MHz PHY clock select (0), no FS/LS-only mode. HFIR is left at the core's value.
 	uint32_t hcfg = rd(DOTG_HCFG);
 	hcfg &= ~(HCFG_FSLSSUPP | HCFG_FSLSPCLKSEL_MASK);
-	hcfg |= (1U << HCFG_FSLSPCLKSEL_SHIFT);
 	wr(DOTG_HCFG, hcfg);
 
 	// internal DMA. BCM2835 datasheet 15.2: GAHBCFG[4:1] are repurposed on this SoC, [2:1] = inverted max AXI burst
@@ -314,20 +358,6 @@ PDDwcOtg::initCore(void)
 	wr(DOTG_HPRT, hprtSafe() | HPRT_PRTPWR);
 	sleepMs(20);
 	return true;
-}
-
-void
-PDDwcOtg::setFrameInterval(uint8_t speed)
-{
-	// PHY clock from the interval the core already holds (7500 = 60 MHz at high speed), as FreeBSD's disabled
-	// dwc_otg_update_host_frame_interval() does: 125 us frames at high speed, 1 ms otherwise
-	uint32_t t = rd(DOTG_HFIR) & 0xFFFF;
-
-	if (t == 0)
-		return;
-	t = (t >= 10000) ? t / 1000 : t / 125;
-	t = (t >= 54) ? 60 : (t >= 39) ? 48 : 30;
-	wr(DOTG_HFIR, t * (speed == kPDSpeedHigh ? 125 : 1000));
 }
 
 bool
@@ -349,7 +379,10 @@ PDDwcOtg::resetRootPort(uint8_t *speed)
 		return false;
 	}
 	*speed = (uint8_t)((v & HPRT_PRTSPD_MASK) >> HPRT_PRTSPD_SHIFT);
-	setFrameInterval(*speed);
+	if (*speed == kPDSpeedHigh) {
+		// one 125 us microframe in PHY clocks: 60 MHz on an 8-bit UTMI+ interface, 30 MHz on a 16-bit one
+		wr(DOTG_HFIR, (rd(DOTG_GUSBCFG) & GUSBCFG_PHYIF) ? 3750 : 7500);
+	}
 	return true;
 }
 
@@ -368,7 +401,7 @@ PDDwcOtg::oneRun(unsigned ch, uint32_t hcchar, uint32_t hcsplt, uint32_t hctsiz,
 	wr(DOTG_HCTSIZ(ch), hctsiz);
 	wr(DOTG_HCDMA(ch), busAddr(dmaOff));
 	wr(DOTG_HCSPLT(ch), hcsplt);
-	OSMemoryBarrier();
+	dmaBarrier();
 	wr(DOTG_HCCHAR(ch), (hcchar | HCCHAR_CHENA) & ~HCCHAR_CHDIS);
 
 	uint64_t t0 = nowMs();
@@ -378,6 +411,8 @@ PDDwcOtg::oneRun(unsigned ch, uint32_t hcchar, uint32_t hcsplt, uint32_t hctsiz,
 		if (h & HCINT_CHHLTD)
 			break;
 		if (nowMs() - t0 > timeoutMs) {
+			fLastHcint = h;
+			fTimeouts++;
 			haltChannel(ch);
 			*hcintOut = 0;
 			*hctsizOut = rd(DOTG_HCTSIZ(ch));
@@ -385,7 +420,8 @@ PDDwcOtg::oneRun(unsigned ch, uint32_t hcchar, uint32_t hcsplt, uint32_t hctsiz,
 		}
 		IODelay(20);
 	}
-	OSMemoryBarrier();
+	dmaBarrier();
+	fLastHcint = h;
 	*hcintOut = h;
 	*hctsizOut = rd(DOTG_HCTSIZ(ch));
 	wr(DOTG_HCINT(ch), 0xFFFFFFFFU);
@@ -558,7 +594,7 @@ PDDwcOtg::control(PDDwcDevice *d, uint8_t bm, uint8_t req, uint16_t val, uint16_
 	setup[7] = (uint8_t)(len >> 8);
 	if (!in && len)
 		memcpy(data, buf, len);
-	OSMemoryBarrier();
+	dmaBarrier();
 
 	const uint64_t t0 = nowMs();
 	// SETUP stage
@@ -669,7 +705,8 @@ PDDwcOtg::enumerate(uint8_t speed, PDDwcDevice *parent, uint8_t parentPort)
 
 	// the first eight bytes of the device descriptor give the endpoint 0 packet size
 	if (!control(d, 0x80, 6, 0x0100, 0, 8, buf, &got) || got < 8) {
-		PD_LOG("no answer at the default address (speed %u%s)\n", speed, d->viaHsHub ? ", through a hub TT" : "");
+		PD_LOG("no answer at the default address (speed %u%s), HCINT 0x%x timeouts %u\n", speed,
+		    d->viaHsHub ? ", through a hub TT" : "", fLastHcint, fTimeouts);
 		freeDevice(d);
 		return NULL;
 	}
@@ -918,6 +955,11 @@ PDDwcOtg::pollRoot(void)
 		    speed == kPDSpeedHigh ? "high" : speed == kPDSpeedFull ? "full" : "low");
 		fRootConnected = true;
 		fRootDev = enumerate(speed, NULL, 0);
+		if (fRootDev == NULL && ++fRootTries < 5) {
+			PD_LOG("root device did not enumerate, try %u of 5 follows\n", fRootTries + 1);
+			fRootConnected = false;
+			sleepMs(500);
+		}
 	} else if (fRootConnected && !connected) {
 		PD_LOG("root port: device removed\n");
 		removeDevice(fRootDev);

@@ -82,7 +82,7 @@ private:
 	void haltChannel(unsigned ch);
 	uint32_t hprtSafe(void) const;                 // HPRT with its write-1-to-clear bits masked
 	bool resetRootPort(uint8_t *speed);
-	void setFrameInterval(uint8_t speed);
+	void logStatus(void);
 	uint32_t busAddr(uint32_t dmaOff) const;
 
 	// one transaction on channel 0 / 1
@@ -126,6 +126,11 @@ private:
 	uint8_t                 fNextAddr;
 	uint64_t                fNextHubPollMs;
 	uint8_t                 fRootSpeed;
+	uint8_t                 fRootTries;
+	uint8_t                 fStatusCount;
+	uint32_t                fLastHcint;
+	uint32_t                fTimeouts;
+	uint64_t                fNextStatusMs;
 };
 
 #endif
