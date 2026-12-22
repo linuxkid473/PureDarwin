@@ -76,6 +76,11 @@ bo_free(struct drm_gem_object *obj)
 		kfree(bo->validated_shader->uniform_addr_offsets);
 		kfree(bo->validated_shader);
 	}
+	if (bo->screen) {
+		drm_gem_object_release(obj);
+		kfree(bo);
+		return;
+	}
 	// nothing of this buffer may be written back into the next one to use the memory
 	if (bo->mappable)
 		pd_vc4_dcache_flush(bo->base.vaddr, obj->size);
@@ -127,6 +132,26 @@ pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 	INIT_LIST_HEAD(&bo->unref_head);
 	bo->base.base.funcs = &pd_vc4_bo_funcs;
 	drm_gem_private_object_init(&v->drm, &bo->base.base, size);
+	return bo;
+}
+
+// the firmware's framebuffer as a buffer the V3D can store into. It is VideoCore memory the CPU only writes
+// through, so it needs no cache maintenance, and it cannot be mapped through this device.
+struct drm_vc4_bo *
+pd_vc4_bo_screen(struct pd_vc4_dev *v, u64 phys, size_t size)
+{
+	struct drm_vc4_bo *bo;
+
+	if ((phys & 15) != 0 || size == 0 || phys + size > 0x40000000ull)
+		return ERR_PTR(-EINVAL);
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (bo == NULL)
+		return ERR_PTR(-ENOMEM);
+	bo->base.paddr = (u32)phys | PD_VC4_BUS_UNCACHED;
+	bo->screen = true;
+	INIT_LIST_HEAD(&bo->unref_head);
+	bo->base.base.funcs = &pd_vc4_bo_funcs;
+	drm_gem_private_object_init(&v->drm, &bo->base.base, PAGE_ALIGN(size));
 	return bo;
 }
 

@@ -44,6 +44,7 @@ struct drm_vc4_bo {
 	struct list_head unref_head;	// on a job's list of its own buffers, or on the free cache
 	uint64_t modifier;
 	bool mappable;
+	bool screen;			// the firmware's framebuffer, not pool memory and with no kernel view
 };
 
 static inline struct drm_vc4_bo *

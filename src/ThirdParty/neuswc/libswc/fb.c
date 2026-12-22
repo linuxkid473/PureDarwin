@@ -9,6 +9,9 @@
 #include "seat.h"
 #include "util.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -976,6 +979,53 @@ gpu_present_flip(struct wld_buffer *buffer, struct wld_buffer *cursor, int32_t c
 	return true;
 }
 
+// A render-only GPU that can draw into the screen itself (PDDRMvc4 on the Raspberry Pi's firmware framebuffer):
+// the frame's damage is blitted straight there, so nothing is read back. ARGON_GFX_DIRECT=1 asks for it.
+static struct {
+	bool tried, active;
+	int fd;		// holds the screen for as long as the compositor runs
+} screen_direct = { .fd = -1 };
+
+static void
+gpu_try_screen(uint32_t want_width, uint32_t want_height)
+{
+	// include/uapi/pd_vc4_scanout.h and drm.h's prime handle to fd
+	struct { uint32_t handle, width, height, pitch; } scanout = { 0 };
+	struct { uint32_t handle, flags; int32_t fd; } prime = { 0 };
+
+	screen_direct.tried = true;
+	if (!getenv("ARGON_GFX_DIRECT") || !gpu.separate || strncmp(gpu.device, "/dev/dri/", 9) != 0)
+		return;
+	screen_direct.fd = open(gpu.device, O_RDWR | O_CLOEXEC);
+	if (screen_direct.fd < 0 || ioctl(screen_direct.fd, _IOR('d', 0x40 + 0x0f, scanout), &scanout) != 0) {
+		fprintf(stderr, "neuswc: %s does not give out the screen (%s), reading frames back\n", gpu.device,
+		        strerror(errno));
+		goto fail;
+	}
+	prime.handle = scanout.handle;
+	prime.flags = O_CLOEXEC;
+	prime.fd = -1;
+	if (scanout.width != want_width || scanout.height != want_height ||
+	    ioctl(screen_direct.fd, _IOWR('d', 0x2d, prime), &prime) != 0 || prime.fd < 0) {
+		fprintf(stderr, "neuswc: screen buffer %ux%u not usable (%s), reading frames back\n", scanout.width,
+		        scanout.height, strerror(errno));
+		goto fail;
+	}
+	screen_direct.active = wld_gl_set_scanout_dmabufs(swc_fb.backend.renderer, &prime.fd, 1, scanout.width,
+	                                                  scanout.height, scanout.pitch);
+	close(prime.fd);
+	if (!screen_direct.active) {
+		fprintf(stderr, "neuswc: GL could not import the screen, reading frames back\n");
+		goto fail;
+	}
+	fprintf(stderr, "neuswc: compositing straight into the screen, %ux%u\n", scanout.width, scanout.height);
+	return;
+fail:
+	if (screen_direct.fd >= 0)
+		close(screen_direct.fd);
+	screen_direct.fd = -1;
+}
+
 // composite on the GPU: the frame's damage and the cursor's old and new places go to the scanout
 // copy, then either the display shows that GPU resource directly or the damaged rows are read back
 static bool
@@ -1015,6 +1065,25 @@ gpu_present(struct wld_buffer *buffer, struct wld_buffer *cursor, int32_t cursor
 		const pixman_box32_t *e = pixman_region32_extents(&damage);
 		fprintf(stderr, "ARGON-GL present %ux%u damage %d,%d-%d,%d%s\n", buffer->width, buffer->height,
 		        e->x1, e->y1, e->x2, e->y2, whole ? " whole" : "");
+	}
+
+	if (!screen_direct.tried && buffer->width == swc_fb.width && buffer->height == swc_fb.height) {
+		gpu_try_screen(buffer->width, buffer->height);
+		// the screen holds whatever was there before, so the first frame goes out whole
+		if (screen_direct.active) {
+			pixman_region32_union_rect(&damage, &damage, 0, 0, buffer->width, buffer->height);
+			whole = true;
+		}
+	}
+	if (screen_direct.active) {
+		result = wld_gl_present_scanout(swc_fb.backend.renderer, buffer, cursor, cursor_x, cursor_y,
+		                                whole ? NULL : &damage, 0);
+		const pixman_box32_t *e = pixman_region32_extents(&damage);
+		fb_stats_add((unsigned long long)(e->x2 - e->x1) * (e->y2 - e->y1), start);
+		pixman_region32_fini(&damage);
+		if (result == WLD_GL_PRESENT_FAILED)
+			gpu_fall_back("screen");
+		return true;
 	}
 
 	if (!gpu.direct_tried && !gpu_read_back_only())

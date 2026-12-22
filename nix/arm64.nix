@@ -834,8 +834,10 @@ EOF
     args=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n')
     gfx=$(echo "$args" | sed -n 's/^argon_gfx=//p')
     stats=$(echo "$args" | grep -qx argon_stats=1 && echo ARGON_GFX_STATS=1)
+    # into the screen itself unless the boot-args say argon_direct=0
+    direct=$(echo "$args" | grep -qx argon_direct=0 || echo ARGON_GFX_DIRECT=1)
     if [ -e /dev/dri/renderD128 ] && [ "$gfx" != cpu ]; then
-    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $stats"
+    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $stats"
     else
     	NEUSWC_ENV="ARGON_GFX=cpu"
     fi

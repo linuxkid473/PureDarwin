@@ -59,6 +59,7 @@ add_fbsdkpi_driver(PDDRMvc4
     LKPI_OPTIONS ${drmopts}
     OBJECTS PDDRMvc4_drm PDDRMvc4_vc4
     XNU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../../fbsdkpi/xnu/PDDRMPlatformDevice.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/pd_vc4_console.cpp"
 )
 
 # the V3D attaches only when asked to with the pdvc4=1 boot-arg

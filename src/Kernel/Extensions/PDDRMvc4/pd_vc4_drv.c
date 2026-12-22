@@ -13,6 +13,7 @@
 #include <drm/drm_syncobj.h>
 
 #include "pd_vc4.h"
+#include <pd_vc4_scanout.h>
 
 #define SUBMIT_MAX_BYTES	(8 * 1024 * 1024)
 #define SUBMIT_MAX_RECS		65536
@@ -273,7 +274,7 @@ job_flush_bos(struct pd_vc4_dev *v, struct vc4_exec_info *exec, bool after)
 	for (u32 i = 0; i < exec->bo_count; i++) {
 		struct drm_gem_cma_object *obj = exec->bo[i];
 
-		if (to_vc4_bo(&obj->base)->validated_shader != NULL)
+		if (to_vc4_bo(&obj->base)->validated_shader != NULL || to_vc4_bo(&obj->base)->screen)
 			continue;
 		if (job_writes(exec, i))
 			pd_vc4_dcache_flush(obj->vaddr, obj->base.size);
@@ -329,7 +330,53 @@ submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
 	return error;
 }
 
+// The screen goes to one client at a time, the compositor, which asks first: it is what every window shows.
+static int
+get_scanout(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_vc4_pd_scanout *args = data;
+	struct pd_vc4_dev *v = to_pd_vc4(drm);
+	struct drm_vc4_bo *bo;
+	uint32_t width, height, pitch;
+	uint64_t phys;
+	int error;
+
+	if (pd_vc4_console_info(&phys, &width, &height, &pitch) != 0 || width > 2048 || height > 2048 ||
+	    pitch < width * 4)
+		return -ENODEV;
+	mutex_lock(&v->bo_lock);
+	if (v->screen_owner != NULL && v->screen_owner != file) {
+		mutex_unlock(&v->bo_lock);
+		return -EBUSY;
+	}
+	v->screen_owner = file;
+	mutex_unlock(&v->bo_lock);
+	bo = pd_vc4_bo_screen(v, phys, (size_t)pitch * height);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+	error = handle_new(file, bo, &args->handle);
+	if (error == 0) {
+		args->width = width;
+		args->height = height;
+		args->pitch = pitch;
+		dev_info(&v->pdev->dev, "vc4: screen %ux%u pitch %u at 0x%llx handed out\n", width, height, pitch, phys);
+	}
+	return error;
+}
+
+static void
+pd_vc4_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct pd_vc4_dev *v = to_pd_vc4(drm);
+
+	mutex_lock(&v->bo_lock);
+	if (v->screen_owner == file)
+		v->screen_owner = NULL;
+	mutex_unlock(&v->bo_lock);
+}
+
 static const struct drm_ioctl_desc pd_vc4_ioctls[] = {
+	DRM_IOCTL_DEF_DRV(VC4_PD_SCANOUT, get_scanout, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_SUBMIT_CL, submit_cl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_WAIT_SEQNO, wait_seqno, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(VC4_WAIT_BO, wait_bo, DRM_RENDER_ALLOW),
@@ -349,6 +396,7 @@ static const struct drm_driver pd_vc4_driver = {
 	.ioctls = pd_vc4_ioctls,
 	.num_ioctls = ARRAY_SIZE(pd_vc4_ioctls),
 	.fops = &pd_vc4_fops,
+	.postclose = pd_vc4_postclose,
 	// mesa picks its vc4 driver by this name
 	.name = "vc4",
 	.desc = "VideoCore IV for PureDarwin",
