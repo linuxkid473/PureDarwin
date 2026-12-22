@@ -27,6 +27,7 @@ pd_vc4_pool_init(struct pd_vc4_dev *v)
 		v->pool = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
 		if (v->pool == NULL)
 			continue;
+		pd_vc4_dcache_flush(v->pool, size);
 		v->pool_bus = (u32)phys | PD_VC4_BUS_UNCACHED;
 		v->pool_pages = size >> PAGE_SHIFT;
 		v->pool_map = kcalloc(BITS_TO_LONGS(v->pool_pages), sizeof(long), GFP_KERNEL);

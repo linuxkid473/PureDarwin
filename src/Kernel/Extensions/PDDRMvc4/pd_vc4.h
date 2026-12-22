@@ -53,6 +53,18 @@ to_pd_vc4(struct drm_device *drm)
 	return container_of(drm, struct pd_vc4_dev, drm);
 }
 
+// The write-combined allocator zeroes through a cached view first. Any of those lines still in a cache would be
+// written back later, over whatever the CPU or the V3D has put there since, so they are cleaned out by address.
+static inline void
+pd_vc4_dcache_flush(const void *va, size_t size)
+{
+	uintptr_t a = (uintptr_t)va & ~(uintptr_t)63, end = (uintptr_t)va + size;
+
+	for (; a < end; a += 64)
+		__asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+	__asm__ volatile("dsb sy" : : : "memory");
+}
+
 // pd_vc4_bo.c
 int pd_vc4_pool_init(struct pd_vc4_dev *v);
 struct drm_vc4_bo *pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero);

@@ -201,6 +201,7 @@ power_on(struct pd_vc4_dev *v)
 		iounmap(mb.regs);
 		return -ENOMEM;
 	}
+	pd_vc4_dcache_flush((const void *)mb.buf, PAGE_SIZE);
 	mb.bus = (u32)phys | PD_VC4_BUS_UNCACHED;
 
 	power_sequence(v, &mb);
@@ -258,6 +259,7 @@ pd_vc4_hw_init(struct pd_vc4_dev *v)
 	    PD_VC4_MAXADDR, &phys);
 	if (v->overflow == NULL)
 		return -ENOMEM;
+	pd_vc4_dcache_flush(v->overflow, PD_VC4_OVERFLOW_BLOCK * PD_VC4_OVERFLOW_BLOCKS);
 	v->overflow_bus = (u32)phys | PD_VC4_BUS_UNCACHED;
 
 	v3d_wr(v, V3D_INTDIS, INT_ALL);		// jobs are polled
@@ -278,6 +280,17 @@ job_dump(struct pd_vc4_dev *v, const char *what)
 	dev_err(&v->pdev->dev, "vc4: pcs 0x%x bfc %u rfc %u int 0x%x bpca 0x%x bpcs 0x%x errstat 0x%x dbge 0x%x\n",
 	    v3d_rd(v, V3D_PCS), v3d_rd(v, V3D_BFC), v3d_rd(v, V3D_RFC), v3d_rd(v, V3D_INTCTL),
 	    v3d_rd(v, V3D_BPCA), v3d_rd(v, V3D_BPCS), v3d_rd(v, V3D_ERRSTAT), v3d_rd(v, V3D_DBGE));
+	// what the binner's list holds now where it stopped: zeros there would be memory overwritten under it
+	{
+		u32 off = (v3d_rd(v, V3D_CT0CA) & ~15u) - v->pool_bus;
+
+		if (off < (v->pool_pages << PAGE_SHIFT) - 16) {
+			const u32 *p = (const u32 *)((const char *)v->pool + off);
+
+			dev_err(&v->pdev->dev, "vc4: list at 0x%x: %08x %08x %08x %08x\n", v->pool_bus + off,
+			    p[0], p[1], p[2], p[3]);
+		}
+	}
 }
 
 // waits for the thread's flush/frame count to move, feeding the binner memory when it asks
@@ -345,7 +358,7 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	}
 	dsb_sy();
 	// the first few say in the log that the V3D works
-	if (v->done_jobs < 3)
+	if (v->done_jobs < 8)
 		dev_info(&v->pdev->dev, "vc4: job %u done, thread status seen 0x%x, errstat 0x%x\n", v->done_jobs + 1,
 		    v->cs_seen, v3d_rd(v, V3D_ERRSTAT));
 	if (++v->done_jobs % 600 == 0)
