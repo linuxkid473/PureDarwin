@@ -73,8 +73,6 @@ uint32_t notify_get_state(int token, uint64_t *state64);
 uint32_t notify_cancel(int token);
 #endif
 #include <fcntl.h>
-#include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
@@ -2168,59 +2166,6 @@ update_screen(struct screen *screen)
 	}
 }
 
-// The video player's hardware layer (PureDarwin, Raspberry Pi): the VideoCore draws the film over the framebuffer, so
-// it has to be told where the window titled "pd-video" is. "x y width height visible" is written beside the wayland
-// socket when it changes. A window that anything overlaps counts as hidden, the layer would be drawn over it
-static void
-report_video_window(void)
-{
-	static char last[80];
-	char now[80] = "0 0 0 0 0\n", path[512], tmp[520];
-	const char *dir = getenv("XDG_RUNTIME_DIR");
-	struct compositor_view *view, *above;
-	int fd;
-
-	if (!dir)
-		return;
-	wl_list_for_each(view, &compositor.views, link)
-	{
-		const struct swc_rectangle *g = &view->base.geometry, *a;
-		bool covered = false;
-
-		if (!view->visible || !view->window || !view->window->base.title ||
-		    strcmp(view->window->base.title, "pd-video"))
-			continue;
-		wl_list_for_each(above, &compositor.views, link)
-		{
-			int32_t top;
-
-			if (above == view)
-				break;
-			if (!above->visible || above->parent == view)
-				continue;
-			a = &above->base.geometry;
-			top = a->y - (above->window ? (int32_t)above->window->frame.height : 0);
-			if (a->x < g->x + (int32_t)g->width && a->x + (int32_t)a->width > g->x &&
-			    top < g->y + (int32_t)g->height && a->y + (int32_t)a->height > g->y)
-				covered = true;
-		}
-		snprintf(now, sizeof(now), "%d %d %u %u %d\n", g->x, g->y, g->width, g->height, !covered);
-		break;
-	}
-	if (!strcmp(now, last))
-		return;
-	snprintf(path, sizeof(path), "%s/pd-video", dir);
-	snprintf(tmp, sizeof(tmp), "%s.new", path);
-	unlink(tmp);
-	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-	if (fd < 0)
-		return;
-	fchmod(fd, 0644);
-	if (write(fd, now, strlen(now)) == (ssize_t)strlen(now) && !rename(tmp, path))
-		memcpy(last, now, sizeof(last));
-	close(fd);
-}
-
 static void
 perform_update(void *data)
 {
@@ -2235,7 +2180,6 @@ perform_update(void *data)
 
 	compositor.updating = true;
 	calculate_damage();
-	report_video_window();
 
 	wl_list_for_each(screen, &swc.screens, link) update_screen(screen);
 

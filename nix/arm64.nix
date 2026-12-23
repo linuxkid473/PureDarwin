@@ -823,7 +823,18 @@ EOF
     du -sh $out
   '';
   # the pi 3b's video player: ffplay from the LGPL FFmpeg, its SDL2 and what libavutil loads
-  pi3MediaArm64Packages = with pdArm64; [ ffmpeg sdl2 libva ];
+  # and pdvideo, which shows what the VideoCore decodes in an ordinary window
+  pdvideoArm64Build = mkArm64Build ./pkgs/apps/pdvideo.nix {
+    src = ../src/Userspace/pdvideo;
+    ffmpeg = pdArm64.ffmpeg;
+    wayland = waylandArm64Build;
+    waylandScanner = pkgs.wayland-scanner;
+    waylandProtocols = pkgs.wayland-protocols;
+    libdrm = libdrmDriArm64Build;
+    ldid = pkgs.ldid;
+    nativeMesonTools = nativeMesonToolsDir;
+  };
+  pi3MediaArm64Packages = (with pdArm64; [ ffmpeg sdl2 libva ]) ++ [ pdvideoArm64Build ];
   # the raspberry pi 3b's gl on PDDRMvc4: the vc4 mesa beside the image's own, for the compositor to load
   # first. neuswc.env picks it at boot; argon_gfx=cpu in the boot-args composites on the cpu instead
   pdgltriVc4Arm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVc4Arm64Build; };
@@ -847,9 +858,9 @@ EOF
     fi
     NEUSWC_LOG=/var/log/neuswc.log
     EOF
-    # playvideo [--fullscreen] <H.264 file>: decoded and shown by the VideoCore IV, which lays the film over a window
-    # the compositor reports the place of, so no picture passes through the cpu. --cpu and --software play in an
-    # ordinary ffplay window instead. There is no fallback. No audio: the pi has no sound driver
+    # playvideo <H.264 file>: pdvideo, a window with controls; decoded and converted by the VideoCore IV.
+    # --fullscreen puts the VideoCore's own layer over the screen instead, without controls. --cpu and --software
+    # play in an ffplay window. There is no fallback. No audio: the pi has no sound driver
     cat > $out/usr/bin/playvideo <<'EOF'
     #!/bin/sh
     mode=window
@@ -868,26 +879,7 @@ EOF
     software) DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats "$@" "$f";;
     full) exec ffmpeg -hide_banner -v error -stats -c:v h264_pdvc -overlay 1 -i "$f" -an "$@" -f null -;;
     esac
-    size=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$f")
-    [ -n "$size" ] || { echo "playvideo: no video in $f"; exit 1; }
-    case $WAYLAND_DISPLAY in /*) dir=''${WAYLAND_DISPLAY%/*};; *) dir=$XDG_RUNTIME_DIR;; esac
-    # the window: black, one picture a second, the film lies over it
-    DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa SDL_VIDEODRIVER=wayland ffplay -v quiet -window_title pd-video \
-        -probesize 32 -analyzeduration 0 -f rawvideo -pixel_format bgr0 -video_size "$size" -framerate 1 -i /dev/zero </dev/null &
-    w=$!
-    v=
-    trap 'kill $w $v 2>/dev/null' EXIT INT TERM
-    # the window takes some seconds to open: the film waits for it
-    n=0
-    while [ $n -lt 60 ]; do
-        read -r x y ww hh shown 2>/dev/null <"$dir/pd-video" && [ "$ww" != 0 ] && break
-        kill -0 $w 2>/dev/null || { echo "playvideo: no window"; exit 1; }
-        sleep 0.5; n=$((n+1))
-    done
-    ffmpeg -hide_banner -nostdin -v error -c:v h264_pdvc -overlay 1 -overlay_follow "$dir/pd-video" -i "$f" -an "$@" -f null - &
-    v=$!
-    echo "playing: close the window or press Ctrl-C to stop"
-    while kill -0 $w 2>/dev/null && kill -0 $v 2>/dev/null; do sleep 1; done
+    exec pdvideo "$@" "$f"
     EOF
     chmod +x $out/usr/bin/playvideo
     cat > $out/usr/bin/gpuinfo <<'EOF'

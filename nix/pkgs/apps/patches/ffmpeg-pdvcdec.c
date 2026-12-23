@@ -12,9 +12,6 @@
  * With the option "overlay" the pictures never come to the ARM: the decoder's output is opaque (a short handle per
  * picture), each one is passed to the firmware's "ril.video_render", which shows it full screen on a hardware layer
  * over the framebuffer, at the picture's own time. The frames returned to the caller are then blank.
- *
- * "overlay_follow" names a file holding "x y width height visible", which the compositor keeps current for the
- * player's window: the layer is moved, shown and hidden to match.
  */
 
 #include <errno.h>
@@ -143,26 +140,6 @@ typedef struct DriverBuffer {
     uint32_t magic, component, port, client_context;
 } DriverBuffer;
 
-/* MMAL_PARAMETER_DISPLAYREGION on the renderer's input port */
-typedef struct DisplayRegion {
-    uint32_t id, size, set, display_num, fullscreen, transform;
-    int32_t x, y, width, height, src_x, src_y, src_width, src_height;
-    uint32_t noaspect, mode, pixel_x, pixel_y;
-    int32_t layer;
-    uint32_t copyprotect, alpha;
-} DisplayRegion;
-
-typedef struct MsgParamSet {
-    MsgHeader h;
-    uint32_t component, handle;
-    DisplayRegion region;
-} MsgParamSet;
-
-#define PARAM_DISPLAYREGION (2u << 16)
-#define SET_FULLSCREEN  2u
-#define SET_DEST_RECT   8u
-#define SET_ALPHA       0x400u
-
 typedef struct MsgBuffer {
     MsgHeader h;
     DriverBuffer drv, ref;
@@ -191,7 +168,6 @@ _Static_assert(sizeof(MsgPortSet) == 304, "firmware layout");
 _Static_assert(sizeof(MsgPortInfo) == 316, "firmware layout");
 _Static_assert(sizeof(MsgPortAction) == 100, "firmware layout");
 _Static_assert(sizeof(MsgBuffer) == 296, "firmware layout");
-_Static_assert(sizeof(DisplayRegion) == 84, "firmware layout");
 
 #define MAX_BUFFERS 8
 
@@ -210,8 +186,6 @@ typedef struct Ready {
 typedef struct PDVCContext {
     const AVClass *class;
     int overlay;
-    char *follow;
-    int region[5];
     PortState render;
     int64_t clock_start, pts_start;
     int fd;
@@ -306,38 +280,6 @@ static int submit(AVCodecContext *avctx, PortState *port, int index, const uint8
     return bulk(avctx, PDVCHIQ_BULK_TX, s->staging, send);
 }
 
-/* puts the layer where the file says the window is. Sent without waiting: the answer is only a status */
-static int follow(AVCodecContext *avctx)
-{
-    PDVCContext *s = avctx->priv_data;
-    MsgParamSet m = { .component = s->render.component, .handle = s->render.handle };
-    int r[5] = { 0 }, n = 0;
-    FILE *f = fopen(s->follow, "r");
-
-    if (f) {
-        n = fscanf(f, "%d %d %d %d %d", &r[0], &r[1], &r[2], &r[3], &r[4]);
-        fclose(f);
-    }
-    if (n != 5 || r[2] <= 0 || r[3] <= 0)
-        memset(r, 0, sizeof(r));
-    if (!memcmp(r, s->region, sizeof(r)))
-        return 0;
-    memcpy(s->region, r, sizeof(r));
-    fill_header(s, &m.h, W_PARAM_SET);
-    m.region.id = PARAM_DISPLAYREGION;
-    m.region.size = sizeof(m.region);
-    m.region.set = SET_ALPHA;
-    if (r[4]) {
-        m.region.set |= SET_FULLSCREEN | SET_DEST_RECT;
-        m.region.x = r[0];
-        m.region.y = r[1];
-        m.region.width = r[2];
-        m.region.height = r[3];
-        m.region.alpha = 255;
-    }
-    return send_msg(avctx, &m, sizeof(m));
-}
-
 /* shows one opaque picture at its time. The renderer's buffer has the same index as the decoder's, which gets its
  * buffer back only when the renderer has let go of it */
 static int show(AVCodecContext *avctx, const MsgBuffer *picture, int index)
@@ -365,8 +307,6 @@ static int show(AVCodecContext *avctx, const MsgBuffer *picture, int index)
             s->clock_start = now;
         }
     }
-    if (s->follow && follow(avctx) < 0)
-        return AVERROR_EXTERNAL;
     fill_header(s, &m.h, W_BUFFER_FROM_HOST);
     m.drv.magic = MAGIC;
     m.drv.component = s->render.component;
@@ -752,7 +692,6 @@ static int component_start(AVCodecContext *avctx)
     s->format_changed = s->eos_sent = s->eos_seen = s->failed = s->given_up = 0;
     s->in.enabled = s->out.enabled = s->render.enabled = 0;
     s->pts_start = AV_NOPTS_VALUE;
-    memset(s->region, 0xff, sizeof(s->region)); /* nothing sent yet: the first look sets the layer */
 
     if ((ret = component_create(avctx, "ril.video_decode", 1, &s->component)) < 0)
         return ret;
@@ -919,8 +858,6 @@ static av_cold int pdvc_close(AVCodecContext *avctx)
 static const AVOption pdvc_options[] = {
     { "overlay", "show the pictures on the VideoCore's own layer, full screen", offsetof(PDVCContext, overlay),
       AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM },
-    { "overlay_follow", "file with the window the layer follows", offsetof(PDVCContext, follow),
-      AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM },
     { NULL },
 };
 
