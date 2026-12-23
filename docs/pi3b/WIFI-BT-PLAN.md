@@ -33,11 +33,11 @@ So Wi-Fi needs drivers and no new interface; Bluetooth needs a transport and an 
 * Both halves need firmware files loaded by the driver. Their licence allows redistributing the binaries but they are
   not open source: copy them from the Raspberry Pi OS already on the card, and do not commit them.
 
-## Phase 0: record a baseline (half of it can be done today)
+## Phase 0: hardware facts from documentation (no baseline run)
 
-On Raspberry Pi OS on the same card, write down: the chip revision, which firmware and NVRAM files load, the GPIO
-functions for both controllers and the UART (`pinctrl`), the SDIO clock and the UART speed. Observe the running system;
-do not read its driver sources or GPL device tree files.
+The owner decided not to record the chip under Raspberry Pi OS first. Take the facts marked **check** from public
+documentation (datasheets, Raspberry Pi documentation, permissively licensed drivers), note the source of each, and
+iterate on the board until it works. Recording the running system stays an option if something cannot be found that way.
 
 ## Phase 1: SD card on SDHOST
 
