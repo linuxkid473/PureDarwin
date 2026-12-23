@@ -59,6 +59,51 @@ protected:
 static bool pd_platform_is_bcm283x(void);
 
 #if defined(__arm64__)
+// the pi 3 has no psci: restart and power off go through the bcm2837 watchdog, the same writes
+// docs/pi3b/scripts/dualboot/boot.cmd makes. mapped at start, haltRestart is no place to map
+#define PD_BCM2837_PM_PHYS      0x3F100000ULL
+#define PD_PM_RSTC              (0x1c / 4)
+#define PD_PM_RSTS              (0x20 / 4)
+#define PD_PM_WDOG              (0x24 / 4)
+#define PD_PM_PASSWORD          0x5a000000U
+#define PD_PM_RSTC_WRCFG        0x00000030U
+#define PD_PM_RSTC_FULL_RESET   0x00000020U
+// the partition the firmware boots next, its bits spread over 0, 2, .. 10. 0 is the usual boot,
+// 63 tells the firmware to stay halted
+#define PD_PM_RSTS_PARTITION    0x00000555U
+
+static volatile uint32_t *gPdBcmPM;
+
+static void
+pd_bcm2837_map_pm(void)
+{
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(PD_BCM2837_PM_PHYS,
+	    0x1000, kIODirectionInOut);
+	IOMemoryMap *map = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
+
+	if (map != NULL) gPdBcmPM = (volatile uint32_t *)map->getVirtualAddress();
+	else IOLog("PDArmPlatformExpert: no BCM2837 watchdog, restart and power off will not work\n");
+	OSSafeReleaseNULL(md);
+}
+
+static int
+pd_bcm2837_reset(bool off)
+{
+	uint32_t rsts, rstc;
+
+	if (gPdBcmPM == NULL) return -1;
+	rsts = gPdBcmPM[PD_PM_RSTS] & ~PD_PM_RSTS_PARTITION;
+	if (off) rsts |= PD_PM_RSTS_PARTITION;
+	gPdBcmPM[PD_PM_RSTS] = PD_PM_PASSWORD | rsts;
+	gPdBcmPM[PD_PM_WDOG] = PD_PM_PASSWORD | 10;
+	rstc = gPdBcmPM[PD_PM_RSTC] & ~PD_PM_RSTC_WRCFG;
+	gPdBcmPM[PD_PM_RSTC] = PD_PM_PASSWORD | rstc | PD_PM_RSTC_FULL_RESET;
+	__builtin_arm_dsb(0xf);
+	// the watchdog fires within a millisecond
+	IODelay(100000);
+	return -1;
+}
+
 // without a handler reboot(2) returned to a torn-down userland and the board sat there,
 // while panics keep the old behaviour so their output stays on the console
 static int
@@ -68,6 +113,11 @@ pdArmHaltRestart(unsigned int type)
 
 	if (PE_parse_boot_argn("pdhaltlog", &log, sizeof(log)) && log != 0)
 		IOLog("pdhaltlog: psci handler, type %u\n", type);
+	// a panic on the pi stays on the screen, there is no serial cable to catch it with
+	if (pd_platform_is_bcm283x()) {
+		if (type != kPEHaltCPU && type != kPERestartCPU) return -1;
+		return pd_bcm2837_reset(type == kPEHaltCPU);
+	}
 	if (type == kPEHaltCPU) return PDArmCPU::systemReset(true);
 	if (type != kPERestartCPU && type != kPEPanicRestartCPU && type != kPEPanicRestartCPUNoCallouts)
 		return -1;
@@ -131,6 +181,7 @@ PDArmPlatformExpert::start(IOService *provider)
 	PDSun60iDVFS_start();
 	PDQcomEPSS_start();
 	PE_halt_restart = pdArmHaltRestart;
+	if (pd_platform_is_bcm283x()) pd_bcm2837_map_pm();
 	if (PDSun50i_isPlatform()) {
 		PDSun50iWatchdog_start();
 		PDSun50iMMC_publish(this);
