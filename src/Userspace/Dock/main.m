@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include <time.h>
 #if __has_include(<notify.h>)
 #include <notify.h>
 #else
@@ -103,6 +104,9 @@ static BOOL magnify = YES;
 @interface DockBarView : NSView {
     NSArray *_items;
     DockItem *_hover;
+    CGImageRef _background;
+    NSSize _backgroundSize;
+    BOOL _backgroundDark;
     id<DockBarDelegate> _delegate;
 }
 - (instancetype)initWithItems:(NSArray *)items delegate:(id<DockBarDelegate>)delegate;
@@ -143,6 +147,7 @@ static BOOL magnify = YES;
 - (void)dealloc
 {
     [_items release];
+    CGImageRelease(_background);
     [super dealloc];
 }
 
@@ -158,12 +163,28 @@ static BOOL magnify = YES;
 
 - (void)drawRect:(NSRect)dirty
 {
+    // PD_DOCK_BENCH=1: what a redraw costs, on stderr
+    static int bench = -1;
+    static uint64_t total, count;
+
+    if (bench < 0)
+        bench = getenv("PD_DOCK_BENCH") != NULL;
+    uint64_t began = bench ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+
+    [self drawDock];
+    if (bench) {
+        total += clock_gettime_nsec_np(CLOCK_MONOTONIC) - began;
+        if (++count % 20 == 0) {
+            fprintf(stderr, "Dock: %.1f ms a redraw\n", total / 20e6);
+            total = 0;
+        }
+    }
+}
+
+- (void)drawBackground:(BOOL)dark
+{
     NSRect bar = [self barRect];
     int i;
-
-    // the window is clear outside the bar, NSRectFill copies so this resets every pixel
-    [[NSColor clearColor] setFill];
-    NSRectFill([self bounds]);
 
     // a soft shadow below the bar, the demo's 0 8px 30px at 18%
     for (i = 0; i < 8; i++) {
@@ -174,8 +195,6 @@ static BOOL magnify = YES;
     }
 
     // the demo's dark dock, rgba(40,40,42,.35) inside a 15% white edge
-    BOOL dark = [[NSAppearance currentDrawingAppearance] _isDark];
-
     // a theme may give the bar its own art
     if (!PDThemeDrawPart(@"dockBackground", nil, bar, [self isFlipped], dark)) {
         [[NSColor colorWithCalibratedWhite:1 alpha:dark ? 0.15 : 0.4] setFill];
@@ -184,6 +203,38 @@ static BOOL magnify = YES;
                : [NSColor colorWithCalibratedWhite:1 alpha:0.28]) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bar, 1, 1) xRadius:BAR_R - 1 yRadius:BAR_R - 1] fill];
     }
+}
+
+- (void)drawDock
+{
+    NSRect bar = [self barRect];
+
+    // the window is clear outside the bar, NSRectFill copies so this resets every pixel
+    [[NSColor clearColor] setFill];
+    NSRectFill([self bounds]);
+
+    // the shadow and the bar never change: drawn once, then copied. Drawing them took 80 ms a time on a Pi 3
+    BOOL dark = [[NSAppearance currentDrawingAppearance] _isDark];
+    NSSize size = [self bounds].size;
+
+    if (_background == NULL || _backgroundDark != dark || !NSEqualSizes(_backgroundSize, size)) {
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef into = CGBitmapContextCreate(NULL, ceil(size.width), ceil(size.height), 8, 0, space,
+                                                  kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+
+        CGColorSpaceRelease(space);
+        CGImageRelease(_background);
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithGraphicsPort:into flipped:NO]];
+        [self drawBackground:dark];
+        [NSGraphicsContext restoreGraphicsState];
+        _background = CGBitmapContextCreateImage(into);
+        _backgroundDark = dark;
+        _backgroundSize = size;
+        CGContextRelease(into);
+    }
+    CGContextDrawImage([[NSGraphicsContext currentContext] graphicsPort],
+                       CGRectMake(0, 0, ceil(size.width), ceil(size.height)), _background);
 
     for (DockItem *item in _items) {
         NSRect r = item->frame;
@@ -206,6 +257,14 @@ static BOOL magnify = YES;
             [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(item->frame) - 2, NSMinY(item->frame) - 5, 4, 4)] fill];
         }
     }
+}
+
+// PD_DOCK_BENCH: the pointer's walk along the tiles, without a pointer
+- (void)benchHover:(NSTimer *)timer
+{
+    static NSUInteger at;
+
+    [self setHover:[_items objectAtIndex:at++ % [_items count]]];
 }
 
 - (DockItem *)itemAtPoint:(NSPoint)p
@@ -536,6 +595,8 @@ static BOOL magnify = YES;
     [_items release];
     _items = [[self makeItems] retain];
     _bar = [[DockBarView alloc] initWithItems:_items delegate:self];
+    if (getenv("PD_DOCK_BENCH") != NULL)
+        [NSTimer scheduledTimerWithTimeInterval:0.1 target:_bar selector:@selector(benchHover:) userInfo:nil repeats:YES];
     size = [_bar frame].size;
     _dock = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
                                         styleMask:NSBorderlessWindowMask
@@ -907,23 +968,29 @@ static NSMenuItem *menuItem(NSMenu *menu, NSString *title, SEL action, id target
     notify_cancel(token);
 }
 
+// the label comes once the pointer rests: showing it resizes and redraws a second window, several times the cost of
+// the dock's own redraw, and a pointer running along the tiles should not pay it for every one
 - (void)dockBar:(DockBarView *)bar hoverItem:(DockItem *)item
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [_tip orderOut:nil];
+    if (item != nil)
+        [self performSelector:@selector(showTip:) withObject:item afterDelay:0.15];
+}
+
+- (void)showTip:(DockItem *)item
 {
     NSSize size;
     NSRect frame;
     NSPoint tile;
 
-    if (item == nil) {
-        [_tip orderOut:nil];
-        return;
-    }
     size = [item->label sizeWithAttributes:[DockTipView attributes]];
     tile = [_dock convertBaseToScreen:NSMakePoint(NSMidX(item->frame), NSMinY(item->frame))];
     // the demo's tip sits 62px above the tile's bottom, 9px side and 3px vertical padding
     frame.size = NSMakeSize(ceil(size.width) + 18 + 8, ceil(size.height) + 6 + 8);
     frame.origin = NSMakePoint(floor(tile.x - frame.size.width / 2), tile.y + 62 - 4);
     [_tipView setText:item->label];
-    [_tip setFrame:frame display:YES];
+    [_tip setFrame:frame display:NO];
     [_tipView setFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
     [_tip orderFront:nil];
     [_tip display];

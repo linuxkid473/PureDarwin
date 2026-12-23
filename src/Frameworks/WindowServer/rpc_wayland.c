@@ -34,6 +34,7 @@
 #include <stdbool.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <pthread.h>
 #include <poll.h>
@@ -48,6 +49,9 @@ struct wsFrame {
     void *pixels;
     size_t size;
     int w, h;
+    // bytes a row, and the GEM handle when the frame is a GPU buffer (vc4)
+    size_t pitch;
+    uint32_t bo;
     int busy;
     // the part of this frame older than the backing store, as x0,y0,x1,y1, empty when x0>=x1
     int staleX0, staleY0, staleX1, staleY1;
@@ -1357,11 +1361,110 @@ static const struct wl_buffer_listener frameListener = {
     .release = frameReleased,
 };
 
+// On the Raspberry Pi's VideoCore IV the frames are V3D buffers the compositor samples where they are. As shared
+// memory every changed pixel is copied and tiled by the compositor's CPU: 200 ms for a maximised window at 1080p.
+// Uapi layouts from vc4_drm.h and drm.h (MIT). ARGON_WS_DMABUF=1 turns it on
+struct wsVc4Create { uint32_t size, flags, handle, pad; };
+struct wsVc4Map { uint32_t handle, flags; uint64_t offset; };
+struct wsGemClose { uint32_t handle, pad; };
+struct wsPrime { uint32_t handle, flags; int32_t fd; };
+struct wsDrmVersion {
+    int major, minor, patch;
+    size_t nameLen;
+    char *name;
+    size_t dateLen;
+    char *date;
+    size_t descLen;
+    char *desc;
+};
+#define WS_DRM_VERSION  _IOWR('d', 0x00, struct wsDrmVersion)
+#define WS_GEM_CLOSE    _IOW('d', 0x09, struct wsGemClose)
+#define WS_PRIME_TO_FD  _IOWR('d', 0x2d, struct wsPrime)
+#define WS_VC4_CREATE   _IOWR('d', 0x43, struct wsVc4Create)
+#define WS_VC4_MMAP     _IOWR('d', 0x44, struct wsVc4Map)
+// the driver's one pool holds every process's buffers, the compositor's too: an app takes only this much of it
+#define WS_BO_BUDGET    (26u << 20)
+
+static struct {
+    int fd;                 // -2 not looked for yet, -1 none
+    size_t used;
+} wsVc4 = { -2, 0 };
+
+static int vc4Fd(void) {
+    if (wsVc4.fd == -2) {
+        const char *off = getenv("ARGON_WS_DMABUF");
+        char name[16] = "";
+        struct wsDrmVersion version = { .nameLen = sizeof(name) - 1, .name = name };
+
+        wsVc4.fd = -1;
+        // off unless asked for: with the pool full the compositor's own allocation fails and it crashes
+        if (off != NULL && strcmp(off, "1") == 0 && ws.dmabuf != NULL) {
+            int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+
+            if (fd >= 0 && ioctl(fd, WS_DRM_VERSION, &version) == 0 && strcmp(name, "vc4") == 0)
+                wsVc4.fd = fd;
+            else if (fd >= 0)
+                close(fd);
+        }
+    }
+    return wsVc4.fd;
+}
+
+static void vc4Close(uint32_t handle) {
+    struct wsGemClose gem = { handle, 0 };
+
+    ioctl(wsVc4.fd, WS_GEM_CLOSE, &gem);
+}
+
+static int frameCreateBuffer(struct wsWindow *window, struct wsFrame *frame, int w, int h) {
+    // the V3D reads a linear picture in rows of whole 4 pixel tiles
+    size_t pitch = (size_t)((w + 3) & ~3) * 4;
+    size_t size = (pitch * (size_t)h + 4095) & ~(size_t)4095;
+    struct wsVc4Create create = { .size = (uint32_t)size };
+    struct wsVc4Map map = { 0 };
+    struct wsPrime prime = { .flags = O_CLOEXEC, .fd = -1 };
+
+    // only ordinary windows: the desktop, menus and panels seldom change, and small windows cost little as they are
+    if (window->level != kWSNormalLevel || vc4Fd() < 0 || size < (256u << 10) || wsVc4.used + size > WS_BO_BUDGET)
+        return 0;
+    if (ioctl(wsVc4.fd, WS_VC4_CREATE, &create) != 0)
+        return 0;
+    map.handle = prime.handle = create.handle;
+    if (ioctl(wsVc4.fd, WS_VC4_MMAP, &map) != 0 || ioctl(wsVc4.fd, WS_PRIME_TO_FD, &prime) != 0) {
+        vc4Close(create.handle);
+        return 0;
+    }
+    void *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, wsVc4.fd, (off_t)map.offset);
+    if (pixels == MAP_FAILED) {
+        close(prime.fd);
+        vc4Close(create.handle);
+        return 0;
+    }
+
+    struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(ws.dmabuf);
+    zwp_linux_buffer_params_v1_add(params, prime.fd, 0, 0, (uint32_t)pitch, 0, 0); // linear
+    frame->buffer = zwp_linux_buffer_params_v1_create_immed(params, w, h, 0x34325241 /* ARGB8888 */, 0);
+    zwp_linux_buffer_params_v1_destroy(params);
+    wl_display_flush(ws.display);
+    close(prime.fd);
+    wl_buffer_add_listener(frame->buffer, &frameListener, frame);
+    frame->pixels = pixels;
+    frame->pitch = pitch;
+    frame->bo = create.handle;
+    frame->size = size;
+    wsVc4.used += size;
+    return 1;
+}
+
 static void frameDestroy(struct wsFrame *frame) {
     if (frame->buffer != NULL)
         wl_buffer_destroy(frame->buffer);
     if (frame->pixels != NULL)
         munmap(frame->pixels, frame->size);
+    if (frame->bo != 0) {
+        vc4Close(frame->bo);
+        wsVc4.used -= frame->size;
+    }
     memset(frame, 0, sizeof(*frame));
 }
 
@@ -1372,6 +1475,8 @@ static int frameCreate(struct wsWindow *window, struct wsFrame *frame, int w, in
     char name[32];
     int fd;
 
+    if (frameCreateBuffer(window, frame, w, h))
+        goto made;
     snprintf(name, sizeof(name), "/wsf.%u.%u", (unsigned)getpid(), ++serial);
     fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0)
@@ -1394,6 +1499,8 @@ static int frameCreate(struct wsWindow *window, struct wsFrame *frame, int w, in
     close(fd);
     wl_buffer_add_listener(frame->buffer, &frameListener, frame);
     frame->size = size;
+    frame->pitch = (size_t)w * 4;
+made:
     frame->w = w;
     frame->h = h;
     frame->staleX0 = 0;
@@ -1542,7 +1649,7 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
     size_t pitch = (size_t)w * 4, copied = 0;
 
     // both buffers must hold a full w x h image, report and skip the copy if not
-    if (cx0 < cx1 && (frame->size < pitch * (size_t)h || window->pixelsSize < pitch * (size_t)h ||
+    if (cx0 < cx1 && (frame->size < frame->pitch * (size_t)h || window->pixelsSize < pitch * (size_t)h ||
                       frame->w != w || frame->h != h || cx0 < 0 || cy0 < 0)) {
         fprintf(stderr, "WindowServer: window %d present skipped, %dx%d pixelsSize %zu frame %dx%d size %zu rect %d,%d-%d,%d\n",
                 window->windowID, w, h, window->pixelsSize, frame->w, frame->h, frame->size, cx0, cy0, cx1, cy1);
@@ -1550,12 +1657,12 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
     }
 
     if (cx0 < cx1) {
-        if (cx0 == 0 && cx1 == w) {
+        if (cx0 == 0 && cx1 == w && frame->pitch == pitch) {
             memcpy((char *)frame->pixels + (size_t)cy0 * pitch, (char *)window->pixels + (size_t)cy0 * pitch,
                    (size_t)(cy1 - cy0) * pitch);
         } else {
             for (int y = cy0; y < cy1; y++)
-                memcpy((char *)frame->pixels + (size_t)y * pitch + (size_t)cx0 * 4,
+                memcpy((char *)frame->pixels + (size_t)y * frame->pitch + (size_t)cx0 * 4,
                        (char *)window->pixels + (size_t)y * pitch + (size_t)cx0 * 4, (size_t)(cx1 - cx0) * 4);
         }
         copied = (size_t)(cx1 - cx0) * (size_t)(cy1 - cy0) * 4;
@@ -1571,7 +1678,7 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
         int mx0 = w, my0 = h, mx1 = 0, my1 = 0;
 
         for (int y = 0; y < h; y++) {
-            const uint32_t *a = (const uint32_t *)((char *)frame->pixels + (size_t)y * pitch);
+            const uint32_t *a = (const uint32_t *)((char *)frame->pixels + (size_t)y * frame->pitch);
             const uint32_t *b = (const uint32_t *)((char *)window->pixels + (size_t)y * pitch);
 
             if (memcmp(a, b, pitch) == 0)
@@ -1588,7 +1695,9 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
         if (mx0 < mx1) {
             fprintf(stderr, "ARGON-DAMAGE missed: window %d %d,%d %dx%d (sent %d,%d %dx%d)\n", window->windowID,
                     mx0, my0, mx1 - mx0, my1 - my0, x0, y0, x1 - x0, y1 - y0);
-            memcpy(frame->pixels, window->pixels, frame->size);
+            for (int y = 0; y < h; y++)
+                memcpy((char *)frame->pixels + (size_t)y * frame->pitch, (char *)window->pixels + (size_t)y * pitch,
+                       pitch);
             x0 = y0 = 0, x1 = w, y1 = h;
         }
     }
@@ -2333,11 +2442,26 @@ static int keyRepeatTimeout(void) {
     return ms < 0 ? 0 : (int)ms;
 }
 
+// true while a repeated key press is still waiting for the app
+static int queueHoldsRepeat(void) {
+    int held = 0;
+
+    pthread_mutex_lock(&ws.queueLock);
+    for (unsigned i = ws.queueHead; i != ws.queueTail && !held;
+         i = (i + 1) % (unsigned)(sizeof(ws.queue) / sizeof(ws.queue[0])))
+        held = ws.queue[i].code == keyRepeat.event.code && ws.queue[i].repeat;
+    pthread_mutex_unlock(&ws.queueLock);
+    return held;
+}
+
 static void keyRepeatFire(void) {
     if (keyRepeat.key == 0 || keyRepeatTimeout() > 0)
         return;
 
-    queuePush(&keyRepeat.event);
+    // an app still busy with the last repeat gets no more: they would queue up and go on arriving after the key
+    // is let go
+    if (!queueHoldsRepeat())
+        queuePush(&keyRepeat.event);
     timespecAddMs(&keyRepeat.next, 1000 / keyRepeat.rate);
 
     // after a stall, carry on from now and skip the backlog

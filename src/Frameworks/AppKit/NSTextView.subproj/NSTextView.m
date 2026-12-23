@@ -490,7 +490,8 @@ NSString * const NSOldSelectedCharacterRange=@"NSOldSelectedCharacterRange";
     _insertionPointOn=[self shouldDrawInsertionPoint];
 
     if (![oldRanges isEqual:[self selectedRanges]]) {
-        [self setNeedsDisplay:YES];
+        for(NSValue *value in [oldRanges arrayByAddingObjectsFromArray:[self selectedRanges]])
+            [self _setNeedsDisplayForCharacterRange:[value rangeValue] downward:NO];
         [self _updateTypingAttributes];
     }
 
@@ -2836,6 +2837,39 @@ static char placeholderKey;
 -(void)setPlaceholderAttributedString:(NSAttributedString *)value {
     objc_setAssociatedObject(self,&placeholderKey,value,OBJC_ASSOCIATION_COPY);
     [self setNeedsDisplay:YES];
+}
+
+// marks the lines of a character range's paragraphs, or from them down when lines below have moved, rather than the
+// whole view: a keystroke in a maximised window redrew all of it, 150 ms on a Raspberry Pi 3
+-(void)_setNeedsDisplayForCharacterRange:(NSRange)range downward:(BOOL)downward {
+    NSLayoutManager *layoutManager=[self layoutManager];
+    NSString        *string=[_textStorage string];
+    NSUInteger       length=[string length];
+
+    if(length==0 || range.location>length){
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    if(NSMaxRange(range)>length)
+        range.length=length-range.location;
+
+    NSRange paragraph=[string paragraphRangeForRange:range];
+    NSRange glyphs=[layoutManager glyphRangeForCharacterRange:paragraph actualCharacterRange:NULL];
+    NSRect  lines=[layoutManager boundingRectForGlyphRange:glyphs inTextContainer:[self textContainer]];
+
+    // the empty line after a last newline has no glyphs
+    if(paragraph.length==0 || lines.size.height<=0){
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    NSRect bounds=[self bounds];
+    NSRect dirty=NSMakeRect(NSMinX(bounds), lines.origin.y+[self textContainerOrigin].y-2, NSWidth(bounds),
+                            NSHeight(lines)+4);
+
+    if(downward)
+        dirty.size.height=NSMaxY(bounds)-dirty.origin.y;
+    [self setNeedsDisplayInRect:dirty];
 }
 
 -(void)drawRect:(NSRect)rect {

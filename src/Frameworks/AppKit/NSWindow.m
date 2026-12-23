@@ -1527,6 +1527,9 @@ static BOOL pdWindowColorsEqual(NSColor *a,NSColor *b) {
 }
 
 -(void)setDocumentEdited:(BOOL)flag {
+   // editors say so on every keystroke, and the title's redraw takes the whole window with it
+   if(_isDocumentEdited==flag)
+    return;
    _isDocumentEdited=flag;
    [self _updatePlatformWindowTitle];
 }

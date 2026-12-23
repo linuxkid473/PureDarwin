@@ -6,6 +6,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 
+#import <objc/runtime.h>
 #import <sys/param.h>
 #import <AppKit/NSLayoutManager.h>
 #import <AppKit/NSGlyphGenerator.h>
@@ -49,6 +50,10 @@ typedef struct {
 @interface NSLayoutManager()
 -(NSRange)validateGlyphsAndLayoutForGlyphRange:(NSRange)glyphRange;
 -(NSRange)_currentGlyphRangeForTextContainer:(NSTextContainer *)container;
+@end
+
+@interface NSTextView (PDPartialDisplay)
+-(void)_setNeedsDisplayForCharacterRange:(NSRange)range downward:(BOOL)downward;
 @end
 
 @implementation NSLayoutManager
@@ -784,7 +789,15 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
     NSTextView      *textView=[container textView];
 
     [textView sizeToFit];
-    [textView setNeedsDisplay:YES];
+    if(textView!=nil){
+        // lines below the edit move only when the text's height does
+        static char heightKey;
+        CGFloat   height=NSHeight([self usedRectForTextContainer:container]);
+        NSNumber *was=objc_getAssociatedObject(textView,&heightKey);
+
+        objc_setAssociatedObject(textView,&heightKey,[NSNumber numberWithDouble:height],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [textView _setNeedsDisplayForCharacterRange:charRange downward:was==nil || [was doubleValue]!=height];
+    }
 
 #if DEBUG_invalidateDisplayForCharacterRange
        NSLog(@"told textView: %@ to redisplay", textView);

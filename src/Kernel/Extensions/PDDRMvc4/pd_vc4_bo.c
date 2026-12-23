@@ -15,7 +15,9 @@ extern int (*pd_drm_mmap_pages)(struct linux_file *filp, off_t offset, size_t si
 
 // Every buffer comes out of one contiguous region taken while the driver attaches: an hour, or a minute, into a
 // session xnu has no run of a screenful of free pages left to give.
-static const unsigned int pool_mb[] = { 128, 96, 64, 48 };
+// 128 MB was full with a 1080p desktop: the compositor keeps a screenful of texture for each of up to twelve
+// pictures, and was then refused
+static const unsigned int pool_mb[] = { 192, 160, 128, 96, 64, 48 };
 
 int
 pd_vc4_pool_init(struct pd_vc4_dev *v)

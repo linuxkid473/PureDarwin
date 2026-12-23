@@ -447,3 +447,29 @@ The full list of Pi 3B specifics, each with its source and status, is in [`QUIRK
 
 No disk was written to during this work. Build output stayed on the external volume. The loader and QEMU are separate
 projects; their changes are carried here as patches. `docs/pi3b/` is documentation only and is not built.
+
+## Desktop speed at 1080p (branch `pd-arm-pi3b-perf`)
+
+Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_BENCH=1` (Dock) and, in a throwaway
+build of Text Editor, a timer that typed into a maximised window.
+
+| | Before | After |
+|---|---|---|
+| One Dock redraw | 87 to 97 ms | 10 to 13 ms |
+| Dock name label, each hover of a sweep | about 74 ms | only once the pointer rests (0.15 s) |
+| Text Editor, drawing one typed character | 150 to 230 ms | 30 to 50 ms |
+| Compositor CPU for that character | about 200 ms | about 110 ms |
+
+* Dock: the shadow and bar are drawn once into a bitmap (they were 75 of the 87 ms).
+* AppKit: a text change marks the changed paragraph, or from it down when lines move, not the whole text view.
+  `setDocumentEdited:` does nothing when the value is unchanged (it redrew the whole window on every keystroke).
+  Text Editor updates its status line when typing pauses: AppKit redraws the rectangle around all dirty parts, and a
+  line at the top with the status at the bottom was the whole window.
+* Held keys no longer pile up repeats in an app that is busy. **Not tried with a keyboard.**
+* **GPU window buffers are built but off** (`ARGON_WS_DMABUF=1`). Text Editor's draw fell to about 10 ms with them in a
+  run whose picture was not confirmed, and they crashed the compositor: the V3D pool (128 MB) filled, and vc4 Mesa
+  segfaults when an allocation is refused. The pool is now 192 MB in the kernel, **not yet booted**. Do not turn the
+  buffers on until the compositor limits its texture cache and survives a refused allocation.
+* The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and
+  passed on behaviour only, no code; the implementer read none of it. Its remaining suggestions are not done:
+  asynchronous GPU jobs, write-combined buffers, page flipping.

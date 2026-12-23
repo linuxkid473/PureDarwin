@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
 #import <AppKit/AppKit.h>
+#include <time.h>
 #import "PDUtility.h"
 
 #define FIND_H 34
@@ -159,7 +160,8 @@ static NSFont *editorFont(void)
 - (void)drawRect:(NSRect)dirty
 {
     NSRect b = [self bounds];
-    NSString *s = [_text string];
+    BOOL status = NSMaxY(dirty) > NSHeight(b) - PD_STATUS_H;
+    NSString *s = status ? [_text string] : @"";
     NSRange sel = [_text selectedRange];
     NSString *before = [s substringToIndex:MIN(sel.location, [s length])];
     NSArray *lines = [before componentsSeparatedByString:@"\n"];
@@ -188,7 +190,8 @@ static NSFont *editorFont(void)
         [NSLocalizedString(@"Done", @"") drawAtPoint:NSMakePoint(NSWidth(b) - 50, PD_TOOLBAR_H + 9)
                                       withAttributes:PDText(PDFont(@"Inter-SemiBold", 12), PDColor(0x4a4a4a, 0xc4c4c4))];
     }
-    PDDrawStatus(NSMakeRect(0, NSHeight(b) - PD_STATUS_H, NSWidth(b), PD_STATUS_H),
+    if (status)
+        PDDrawStatus(NSMakeRect(0, NSHeight(b) - PD_STATUS_H, NSWidth(b), PD_STATUS_H),
                  [NSString stringWithFormat:NSLocalizedString(@"Line %lu, Column %lu   Plain Text   UTF-8   LF", @""),
                   (unsigned long)[lines count], (unsigned long)[[lines lastObject] length] + 1],
                  [NSString stringWithFormat:NSLocalizedString(@"%lu words, %lu characters", @""), (unsigned long)words, (unsigned long)[s length]]);
@@ -213,11 +216,31 @@ static NSFont *editorFont(void)
 
 - (void)textDidChange:(NSNotification *)note
 {
-    [self setNeedsDisplay:YES];
-    [[self window] setDocumentEdited:[self edited]];
+    BOOL edited = [self edited];
+
+    // the counts at the bottom change with every character, the rest of the window when the document becomes
+    // edited or clean
+    if (edited != [[self window] isDocumentEdited])
+        [self setNeedsDisplay:YES];
+    else
+        [self updateStatusSoon];
+    [[self window] setDocumentEdited:edited];
 }
 
 - (void)textViewDidChangeSelection:(NSNotification *)note
+{
+    [self updateStatusSoon];
+}
+
+// the status line is at the far end of the window from the text being typed, and redrawn together they make a
+// rectangle that is the whole window: it follows when the typing pauses
+- (void)updateStatusSoon
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateStatus) object:nil];
+    [self performSelector:@selector(updateStatus) withObject:nil afterDelay:0.3];
+}
+
+- (void)updateStatus
 {
     [self setNeedsDisplayInRect:NSMakeRect(0, NSHeight([self bounds]) - PD_STATUS_H, NSWidth([self bounds]), PD_STATUS_H)];
 }
@@ -426,6 +449,10 @@ static NSFont *editorFont(void)
     [w setContentView:v];
     [_windows addObject:w];
     [w makeKeyAndOrderFront:nil];
+    if (getenv("PD_TYPE_BENCH") != NULL) {
+        [w setFrame:[[NSScreen mainScreen] visibleFrame] display:YES];
+        [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(benchType:) userInfo:v repeats:YES];
+    }
     [w makeFirstResponder:v->_text];
 }
 
@@ -508,6 +535,21 @@ static NSFont *editorFont(void)
     [_windows removeObject:[note object]];
     if ([_windows count] == 0)
         [NSApp terminate:self];
+}
+
+// PD_TYPE_BENCH: what one typed character costs
+- (void)benchType:(NSTimer *)timer
+{
+    NSTextView *text = [[timer userInfo] valueForKey:@"text"];
+    uint64_t began = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    static int n;
+
+    [text insertText:++n % 60 ? @"a" : @"\n"];
+    uint64_t inserted = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    [[text window] displayIfNeeded];
+    fprintf(stderr, "key insert %llu ms draw %llu ms window %.0fx%.0f\n", (inserted - began) / 1000000,
+            (clock_gettime_nsec_np(CLOCK_MONOTONIC) - inserted) / 1000000, [[text window] frame].size.width,
+            [[text window] frame].size.height);
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note
