@@ -484,8 +484,14 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
   * One general shader did mask and tint work on every pixel. Plain copies and fills have their own.
   A composited frame was read back and looked right (orientation, shadows, corners). `swcsnap` draws on the CPU and
   leaves GPU buffer windows out of its picture.
-* Left: WindowServer declares no opaque region, so the compositor also draws everything under each window. Kernel job
-  submission is still synchronous.
+* **Solid windows** (`ARGON_WS_OPAQUE=0` to turn off): AppKit tells WindowServer when a window draws every pixel,
+  WindowServer declares an opaque region for ordinary windows with no blur or fade, and the compositor draws no shadow
+  under it. A composited frame looked right, but **no speed change was measured**: the same drag, switched on and off
+  twice each, took about 31 ms of compositor CPU a frame either way. It has **not been confirmed that the region
+  reaches the compositor** (`WAYLAND_DEBUG=1` printed no `set_opaque_region`, not followed up).
+* Left: the point above, and kernel job submission is still synchronous.
+* AppKit compiles against the headers of the installed WindowServer package, so after `message.h` changes, rebuild that
+  package first.
 * A restart can be done without hands: `sudo shutdown -r`, then `sudo /usr/bin/desktop` over SSH (the image logs
   `user` in by itself).
 * The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and

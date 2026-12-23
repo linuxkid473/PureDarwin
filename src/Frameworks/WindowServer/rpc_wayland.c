@@ -118,6 +118,8 @@ struct wsWindow {
     struct ext_background_effect_surface_v1 *blurEffect;
     struct wp_alpha_modifier_surface_v1 *alphaModifier;
     int blurOn, blurInset, blurRadius, blurDirty;
+    // AppKit says every pixel is solid; faded by setAlphaValue; what the surface's opaque region says now
+    int solid, faded, opaqueSent;
     int ignoresMouse, inputDirty;
     // -[NSWindow setMouseConfinementRect:] in surface coordinates, confineW 0 for none
     int confineX, confineY, confineW, confineH;
@@ -3595,6 +3597,22 @@ static void windowApplyPendingState(struct wsWindow *window) {
     if (window->blurDirty) {
         windowApplyBlur(window);
     }
+    // the compositor draws nothing under an opaque region, ordinary windows with no blur or fade only
+    const char *env = getenv("ARGON_WS_OPAQUE");
+    int opaque = window->solid && !window->faded && !window->blurOn && window->level == kWSNormalLevel &&
+                 (env == NULL || strcmp(env, "0") != 0);
+
+    if (opaque != window->opaqueSent && window->surface != NULL) {
+        struct wl_region *region = opaque ? wl_compositor_create_region(ws.compositor) : NULL;
+
+        // larger than any window, the compositor clips it to the window
+        if (region != NULL)
+            wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX);
+        wl_surface_set_opaque_region(window->surface, region);
+        if (region != NULL)
+            wl_region_destroy(region);
+        window->opaqueSent = opaque;
+    }
     // an empty input region keeps the compositor from ever giving this surface the pointer
     if (window->inputDirty) {
         struct wl_region *empty = window->ignoresMouse || window->titleTop > 0 ? wl_compositor_create_region(ws.compositor) : NULL;
@@ -3698,6 +3716,8 @@ kern_return_t _windowServerRPC(void *data, size_t len, void *reply, int *replyLe
                     return KERN_RESOURCE_SHORTAGE;
             }
             wp_alpha_modifier_surface_v1_set_multiplier(window->alphaModifier, msg->multiplier);
+            window->faded = msg->multiplier != UINT32_MAX;
+            windowApplyPendingState(window);
             if (window->acked && window->state != HIDDEN && window->state != MINIMIZED) {
                 wl_surface_commit(window->surface);
                 wl_display_flush(ws.display);
@@ -3714,6 +3734,17 @@ kern_return_t _windowServerRPC(void *data, size_t len, void *reply, int *replyLe
             }
             window->blurOn = msg->val2, window->blurInset = msg->val3, window->blurRadius = msg->val4;
             window->blurDirty = 1;
+            return KERN_SUCCESS;
+        }
+
+        case kWSWindowSetOpaque: {
+            struct wsRPCSimple *msg = (struct wsRPCSimple *)data;
+            struct wsWindow *window = windowForID(msg->val1);
+
+            if (window == NULL) {
+                return KERN_FAILURE;
+            }
+            window->solid = msg->val2;
             return KERN_SUCCESS;
         }
 

@@ -35,6 +35,8 @@ enum {
     // wsRPCWindow: window, confinement rect in window coordinates, zero size to clear
     kWSWindowSetConfinement = 12,
     kWSWindowSetAlpha = 13,
+    // wsRPCSimple: window, 1 when it draws every pixel solid, so what is under it need not be drawn
+    kWSWindowSetOpaque = 14,
     kCGGetLastMouseDelta = 100,
     kCGGetMouseLocation = 101,
     /* windowID 0 asks for the active application window. */

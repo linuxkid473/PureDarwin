@@ -238,6 +238,9 @@ APPKIT_EXPORT NSString *const NSWindowDidEndLiveResizeNotification;
     int _flushDisabled;
 
     BOOL _isOpaque;
+    // setOpaque:NO was called, and what the window server was last told about solid pixels
+    BOOL _declaredClear;
+    BOOL _sentSolid;
     BOOL _isVisible;
     BOOL _lastOcclusionVisible;
     BOOL _isDocumentEdited;

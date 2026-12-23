@@ -1606,6 +1606,7 @@ static char mouseConfinementRectKey;
 
 -(void)setOpaque:(BOOL)value {
    _isOpaque=value;
+   _declaredClear=!value;
 }
 
 -(void)setParentWindow:(NSWindow *)value {
@@ -2522,11 +2523,30 @@ static int windowServerDMABufIdle(int windowID,unsigned long long bufferID){
     return _windowServerDMABufIdle(windowID,bufferID);
 }
 
+// tells the window server when the window starts or stops being solid all over. _isOpaque is not the test: it
+// stays NO unless a program sets it
+-(void)_syncSolid {
+    BOOL solid = !_declaredClear && _alphaValue >= 1 &&
+        [[_backgroundColor colorUsingColorSpaceName:NSDeviceRGBColorSpace] alphaComponent] >= 1;
+
+    if(solid == _sentSolid)
+        return;
+    _sentSolid = solid;
+
+    struct wsRPCSimple data = {
+        { kWSWindowSetOpaque, sizeof(struct wsRPCSimple) - sizeof(struct wsRPCBase) },
+        (int)_number, solid, 0, 0
+    };
+
+    _windowServerRPC(&data, sizeof(data), NULL, NULL);
+}
+
 -(void)flushWindow {
     if(_flushDisabled > 0)
         _flushNeeded=YES;
     else {
         _flushNeeded=NO;
+        [self _syncSolid];
 
         if(!([self isOpaque] && [_contentView isKindOfClass:[NSOpenGLView class]] && [_contentView isOpaque])) {
             struct wsRPCWindow flush = {

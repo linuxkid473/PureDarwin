@@ -457,6 +457,22 @@ repaint_view(struct target *target, struct compositor_view *view,
 
 		pixman_region32_init(&shadow);
 		pixman_region32_copy(&shadow, &view_damage);
+		// none of it shows under the window's own opaque pixels
+		if (pixman_region32_not_empty(&view->surface->state.opaque)) {
+			pixman_region32_t solid, corners;
+
+			pixman_region32_init(&solid);
+			pixman_region32_copy(&solid, &view->surface->state.opaque);
+			pixman_region32_translate(&solid, buf_x, buf_y);
+			pixman_region32_intersect(&solid, &solid, &geom_region);
+			if (view->corner_radius) {
+				corner_region(view, &corners);
+				pixman_region32_subtract(&solid, &solid, &corners);
+				pixman_region32_fini(&corners);
+			}
+			pixman_region32_subtract(&shadow, &shadow, &solid);
+			pixman_region32_fini(&solid);
+		}
 		pixman_region32_translate(&shadow, -target_geom->x, -target_geom->y);
 		// the shadow falls under the title strip and the content as one window
 		wld_draw_shadow(swc.backend->renderer, &shadow, geom->x - target_geom->x,
