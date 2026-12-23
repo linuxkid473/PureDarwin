@@ -466,10 +466,18 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
   Text Editor updates its status line when typing pauses: AppKit redraws the rectangle around all dirty parts, and a
   line at the top with the status at the bottom was the whole window.
 * Held keys no longer pile up repeats in an app that is busy. **Not tried with a keyboard.**
-* **GPU window buffers are built but off** (`ARGON_WS_DMABUF=1`). Text Editor's draw fell to about 10 ms with them in a
-  run whose picture was not confirmed, and they crashed the compositor: the V3D pool (128 MB) filled, and vc4 Mesa
-  segfaults when an allocation is refused. The pool is now 192 MB in the kernel, **not yet booted**. Do not turn the
-  buffers on until the compositor limits its texture cache and survives a refused allocation.
+* **GPU window buffers** (WindowServer, on by default, `ARGON_WS_DMABUF=0` to turn off): an ordinary window of 256 KB
+  or more is drawn into V3D buffers that the compositor samples in place. Typing in the maximised editor, the
+  compositor then uploaded nothing and took 69 to 81 ms of CPU a frame instead of 93 to 124; the editor's own draw time
+  was about the same (45 to 53 ms). Screenshots of such windows were not checked.
+* The pool is 192 MB and the desktop alone holds about 90 MB at 1080p. A buffer marked `VC4_PD_CREATE_SPARE` is given
+  only while the pool keeps the named number of MB free (the window library asks for 56), else the window stays in
+  shared memory. The compositor segfaults in vc4 Mesa when it is refused an allocation, which happened once with 128 MB
+  and no reserve. Its texture cache still has no limit of its own.
+* What is left is mostly synchronous GPU jobs: about 11 ms to render and 2 ms of cache maintenance each, several a
+  frame. Window dragging has not been measured or sped up.
+* A restart can be done without hands: `sudo shutdown -r`, then `sudo /usr/bin/desktop` over SSH (the image logs
+  `user` in by itself).
 * The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and
   passed on behaviour only, no code; the implementer read none of it. Its remaining suggestions are not done:
   asynchronous GPU jobs, write-combined buffers, page flipping.
