@@ -75,6 +75,8 @@ void compositor_apply_window_style(struct compositor_view *view);
 struct compositor_view {
 	struct view base;
 	struct surface *surface;
+	// this view's picture on the VideoCore's display, when that composites (layers_vc4.h)
+	struct pd_layer *layer;
 	// a killed client's wl_surface goes before the role that owns this view, so it clears surface
 	struct wl_listener surface_destroy_listener;
 	struct wld_buffer *buffer;

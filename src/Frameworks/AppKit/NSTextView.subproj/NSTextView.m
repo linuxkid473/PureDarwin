@@ -740,10 +740,8 @@ NSString * const NSOldSelectedCharacterRange=@"NSOldSelectedCharacterRange";
 -(void)_displayInsertionPointWithState:(BOOL)ison {
     _insertionPointOn=ison;
 
-    [self lockFocus];
-    [self drawInsertionPointInRect:_insertionPointRect color:_insertionPointColor turnedOn:_insertionPointOn];
-    [self unlockFocus];
-    [[self window] flushWindow];
+    // only the caret's own rectangle: drawn under lockFocus, each blink marked the whole text view as changed
+    [self setNeedsDisplayInRect:NSInsetRect(_insertionPointRect,-1,-1)];
 }
 
 -(void)_insertionPointTimerFired:(NSTimer *)timer {

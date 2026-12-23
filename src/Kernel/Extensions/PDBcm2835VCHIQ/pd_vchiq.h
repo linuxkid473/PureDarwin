@@ -24,6 +24,14 @@ struct pdvchiq_io {
 	uint32_t timeout_ms;
 };
 
+// a message that announces a bulk transfer, and the transfer, with nothing from any other open in between. The display
+// service serves one command at a time: a second command queued between the two halves would leave both waiting
+struct pdvchiq_bulk_cmd {
+	struct pdvchiq_io msg, data;
+};
+
+#define PDVCHIQ_CMD_BULK_TX	_IOW('V', 6, struct pdvchiq_bulk_cmd)
+#define PDVCHIQ_CMD_BULK_RX	_IOW('V', 7, struct pdvchiq_bulk_cmd)
 #define PDVCHIQ_OPEN	_IOW('V', 1, struct pdvchiq_open)
 #define PDVCHIQ_SEND	_IOW('V', 2, struct pdvchiq_io)
 #define PDVCHIQ_RECV	_IOWR('V', 3, struct pdvchiq_io)

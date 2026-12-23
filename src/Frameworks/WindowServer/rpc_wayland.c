@@ -45,6 +45,40 @@
 #include <xkbcommon/xkbcommon.h>
 
 // a finished frame the compositor reads while AppKit draws the next one into the backing store
+// a few separate rectangles: a typed character and a status line at the bottom of a window are two small copies,
+// their bounding box is the whole window
+#define WS_RECTS 4
+struct wsRect { int x0, y0, x1, y1; };
+struct wsRects { int count; struct wsRect r[WS_RECTS]; };
+
+static void rectsAdd(struct wsRects *rects, struct wsRect add) {
+    int best = -1;
+    long long bestGrowth = 0;
+
+    if (add.x0 >= add.x1 || add.y0 >= add.y1)
+        return;
+    for (int i = 0; i < rects->count; i++) {
+        struct wsRect *r = &rects->r[i];
+        struct wsRect both = { add.x0 < r->x0 ? add.x0 : r->x0, add.y0 < r->y0 ? add.y0 : r->y0,
+                               add.x1 > r->x1 ? add.x1 : r->x1, add.y1 > r->y1 ? add.y1 : r->y1 };
+        long long growth = (long long)(both.x1 - both.x0) * (both.y1 - both.y0) -
+                           (long long)(r->x1 - r->x0) * (r->y1 - r->y0) -
+                           (long long)(add.x1 - add.x0) * (add.y1 - add.y0);
+
+        if (best < 0 || growth < bestGrowth)
+            best = i, bestGrowth = growth;
+    }
+    // joined where that copies no pixel more than the two apart, or when the list is full
+    if (best >= 0 && (bestGrowth <= 0 || rects->count == WS_RECTS)) {
+        struct wsRect *r = &rects->r[best];
+
+        r->x0 = add.x0 < r->x0 ? add.x0 : r->x0, r->y0 = add.y0 < r->y0 ? add.y0 : r->y0;
+        r->x1 = add.x1 > r->x1 ? add.x1 : r->x1, r->y1 = add.y1 > r->y1 ? add.y1 : r->y1;
+        return;
+    }
+    rects->r[rects->count++] = add;
+}
+
 struct wsFrame {
     struct wl_buffer *buffer;
     void *pixels;
@@ -54,8 +88,8 @@ struct wsFrame {
     size_t pitch;
     uint32_t bo;
     int busy;
-    // the part of this frame older than the backing store, as x0,y0,x1,y1, empty when x0>=x1
-    int staleX0, staleY0, staleX1, staleY1;
+    // the parts of this frame older than the backing store
+    struct wsRects stale;
 };
 
 #define WS_FRAMES 3
@@ -1565,10 +1599,8 @@ static int frameCreate(struct wsWindow *window, struct wsFrame *frame, int w, in
 made:
     frame->w = w;
     frame->h = h;
-    frame->staleX0 = 0;
-    frame->staleY0 = 0;
-    frame->staleX1 = w;
-    frame->staleY1 = h;
+    frame->stale.count = 1;
+    frame->stale.r[0] = (struct wsRect){ 0, 0, w, h };
     return 1;
 }
 
@@ -1690,35 +1722,24 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
         return 0;
     }
 
-    int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
-
-    if (frame->staleX0 < frame->staleX1) {
-        if (cx0 >= cx1) {
-            cx0 = frame->staleX0, cy0 = frame->staleY0, cx1 = frame->staleX1, cy1 = frame->staleY1;
-        } else {
-            cx0 = cx0 < frame->staleX0 ? cx0 : frame->staleX0;
-            cy0 = cy0 < frame->staleY0 ? cy0 : frame->staleY0;
-            cx1 = cx1 > frame->staleX1 ? cx1 : frame->staleX1;
-            cy1 = cy1 > frame->staleY1 ? cy1 : frame->staleY1;
-        }
-    }
-
-    // stale rects can predate a resize, so they may lie outside the current size
-    cx1 = cx1 > w ? w : cx1, cy1 = cy1 > h ? h : cy1;
-    if (cx0 >= cx1 || cy0 >= cy1)
-        cx0 = cy0 = cx1 = cy1 = 0;
-
+    struct wsRects copy = frame->stale;
     size_t pitch = (size_t)w * 4, copied = 0;
 
-    // both buffers must hold a full w x h image, report and skip the copy if not
-    if (cx0 < cx1 && (frame->size < frame->pitch * (size_t)h || window->pixelsSize < pitch * (size_t)h ||
-                      frame->w != w || frame->h != h || cx0 < 0 || cy0 < 0)) {
-        fprintf(stderr, "WindowServer: window %d present skipped, %dx%d pixelsSize %zu frame %dx%d size %zu rect %d,%d-%d,%d\n",
-                window->windowID, w, h, window->pixelsSize, frame->w, frame->h, frame->size, cx0, cy0, cx1, cy1);
-        cx0 = cy0 = cx1 = cy1 = 0;
-    }
+    rectsAdd(&copy, (struct wsRect){ x0, y0, x1, y1 });
+    for (int i = 0; i < copy.count; i++) {
+        // stale rects can predate a resize, so they may lie outside the current size
+        int cx0 = copy.r[i].x0, cy0 = copy.r[i].y0;
+        int cx1 = copy.r[i].x1 > w ? w : copy.r[i].x1, cy1 = copy.r[i].y1 > h ? h : copy.r[i].y1;
 
-    if (cx0 < cx1) {
+        if (cx0 >= cx1 || cy0 >= cy1)
+            continue;
+        // both buffers must hold a full w x h image, report and skip the copy if not
+        if (frame->size < frame->pitch * (size_t)h || window->pixelsSize < pitch * (size_t)h ||
+            frame->w != w || frame->h != h || cx0 < 0 || cy0 < 0) {
+            fprintf(stderr, "WindowServer: window %d present skipped, %dx%d pixelsSize %zu frame %dx%d size %zu rect %d,%d-%d,%d\n",
+                    window->windowID, w, h, window->pixelsSize, frame->w, frame->h, frame->size, cx0, cy0, cx1, cy1);
+            break;
+        }
         if (cx0 == 0 && cx1 == w && frame->pitch == pitch) {
             memcpy((char *)frame->pixels + (size_t)cy0 * pitch, (char *)window->pixels + (size_t)cy0 * pitch,
                    (size_t)(cy1 - cy0) * pitch);
@@ -1727,9 +1748,9 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
                 memcpy((char *)frame->pixels + (size_t)y * frame->pitch + (size_t)cx0 * 4,
                        (char *)window->pixels + (size_t)y * pitch + (size_t)cx0 * 4, (size_t)(cx1 - cx0) * 4);
         }
-        copied = (size_t)(cx1 - cx0) * (size_t)(cy1 - cy0) * 4;
+        copied += (size_t)(cx1 - cx0) * (size_t)(cy1 - cy0) * 4;
     }
-    frame->staleX0 = frame->staleY0 = frame->staleX1 = frame->staleY1 = 0;
+    frame->stale.count = 0;
 
     // ARGON_DAMAGE_CHECK: the frame must now equal the backing store, anything else is damage AppKit missed
     static int check = -1;
@@ -1771,14 +1792,7 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
 
             if (other == frame || other->buffer == NULL)
                 continue;
-            if (other->staleX0 >= other->staleX1) {
-                other->staleX0 = x0, other->staleY0 = y0, other->staleX1 = x1, other->staleY1 = y1;
-            } else {
-                other->staleX0 = x0 < other->staleX0 ? x0 : other->staleX0;
-                other->staleY0 = y0 < other->staleY0 ? y0 : other->staleY0;
-                other->staleX1 = x1 > other->staleX1 ? x1 : other->staleX1;
-                other->staleY1 = y1 > other->staleY1 ? y1 : other->staleY1;
-            }
+            rectsAdd(&other->stale, (struct wsRect){ x0, y0, x1, y1 });
         }
     }
     pthread_mutex_unlock(&ws.pixelsLock);

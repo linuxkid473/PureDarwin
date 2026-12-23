@@ -18,7 +18,7 @@ cp "$ARGS" "$W/ird/EFI/BOOT/boot-args.txt"
 (cd "$W/ird" && find EFI | sort | cpio -o --format newc --quiet) > "$W/initrd.cpio"
 # gpio=14,15=a0 puts the PL011 (the kernel's serial console) on header pins 8 and 10
 printf '%s\n' arm_64bit=1 kernel=kernel8.img 'initramfs initrd.cpio 0x08000000' 'gpio=14,15=a0' \
-    hdmi_force_hotplug=1 disable_overscan=1 force_turbo=1 hdmi_group=1 hdmi_mode=4 gpu_mem=76 > "$W/config.txt"
+    hdmi_force_hotplug=1 disable_overscan=1 force_turbo=1 hdmi_group=1 hdmi_mode=4 gpu_mem=128 > "$W/config.txt"
 cp -c "$IN" "$OUT" 2>/dev/null || cp "$IN" "$OUT"
 DEV=/dev/$(diskutil image attach --noMount "$OUT" | awk '/disk[0-9]/{print $1; exit}' | sed 's|^/dev/||')
 diskutil mount "${DEV}s1" >/dev/null

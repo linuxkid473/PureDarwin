@@ -384,6 +384,15 @@ view_buffer_is_opaque(struct compositor_view *view)
 	return view->buffer_opaque;
 }
 
+#ifdef ENABLE_DARWIN_FB
+static bool layers_update(struct screen *screen);
+static void layer_damage(struct compositor_view *view, pixman_region32_t *region);
+static void layer_destroy(struct compositor_view *view);
+static void layer_redraw_strip(struct compositor_view *view);
+static bool layer_defers_copy(struct compositor_view *view);
+static void layer_redraw(struct compositor_view *view);
+#endif
+
 // the four corner squares a rounded window does not fully cover, in global coordinates
 static void
 corner_region(struct compositor_view *view, pixman_region32_t *corners)
@@ -452,7 +461,7 @@ repaint_view(struct target *target, struct compositor_view *view,
 
 	// the shadow goes down first, the window and its rounded corners are drawn over it
 	// a tiny or off-screen helper window gets none, its shadow would only smudge the edge of the screen
-	if (view->shadow && geom->width >= 32 && geom->height >= 32 && geom->y + (int32_t)geom->height > target_geom->y) {
+	if (view->shadow && geom->width >= 32 && geom->height >= 32 && geom->y + (int32_t)geom->height > 0) {
 		pixman_region32_t shadow;
 
 		pixman_region32_init(&shadow);
@@ -839,6 +848,9 @@ compositor_apply_window_style(struct compositor_view *view)
 {
 	view->corner_radius = (window_style & WINDOW_STYLE_SQUARE) ? 0 : WINDOW_CORNER_RADIUS;
 	view->shadow = (window_style & WINDOW_STYLE_FLAT) ? 0 : WINDOW_SHADOW_BLUR + WINDOW_SHADOW_OFFSET;
+#ifdef ENABLE_DARWIN_FB
+	layer_redraw(view);
+#endif
 }
 
 static int
@@ -1301,6 +1313,9 @@ attach(struct view *base, struct wld_buffer *buffer)
 			view->border.damaged_border2 = true;
 			view->decor.damaged = true;
 			pixman_region32_clear(&view->clip);
+#ifdef ENABLE_DARWIN_FB
+			layer_redraw(view);
+#endif
 
 			view_update_screens(&view->base);
 			update(&view->base);
@@ -1321,7 +1336,14 @@ move(struct view *base, int32_t x, int32_t y)
 	}
 
 	if (view_set_position(&view->base, x, y)) {
+		/* a window that only moved looks the same: the screen is damaged below, the picture of it stands */
+		bool border1 = view->border.damaged_border1, border2 = view->border.damaged_border2,
+		     decor = view->decor.damaged;
+
 		update_extents(view);
+		view->border.damaged_border1 = border1;
+		view->border.damaged_border2 = border2;
+		view->decor.damaged = decor;
 
 		if (view->visible) {
 			/* Assume worst-case no clipping until we draw the next frame (in
@@ -1737,6 +1759,7 @@ compositor_create_view(struct surface *surface)
 	view->focus_on_click = false;
 	view->corner_radius = 0;
 	view->shadow = 0;
+	view->layer = NULL;
 	view->stack_layer = STACK_LAYER_NORMAL;
 	view->extents.x1 = 0;
 	view->extents.y1 = 0;
@@ -1768,6 +1791,9 @@ compositor_create_view(struct surface *surface)
 void
 compositor_view_destroy(struct compositor_view *view)
 {
+#ifdef ENABLE_DARWIN_FB
+	layer_destroy(view);
+#endif
 	struct compositor_view *other;
 
 	wl_signal_emit(&view->destroy_signal, NULL);
@@ -1970,6 +1996,10 @@ compositor_view_damage_decor(struct compositor_view *view)
 
 /* }}} */
 
+#ifdef ENABLE_DARWIN_FB
+#include "layers_vc4.h"
+#endif
+
 static void
 calculate_damage(void)
 {
@@ -2020,7 +2050,11 @@ calculate_damage(void)
 
 		if (pixman_region32_not_empty(surface_damage)) {
 			view->buffer_opaque_valid = false;
-			renderer_flush_view(view);
+#ifdef ENABLE_DARWIN_FB
+			/* a layer is composed from the client's own memory: the GPU's copy can wait until it is wanted */
+			if (!layer_defers_copy(view))
+#endif
+				renderer_flush_view(view);
 #ifdef ENABLE_DARWIN_FB
 			fb_buffer_changed(view->buffer, surface_damage);
 #endif
@@ -2030,6 +2064,9 @@ calculate_damage(void)
 			                          geom->x - view->buffer_offset_x,
 			                          geom->y - view->buffer_offset_y);
 
+#ifdef ENABLE_DARWIN_FB
+			layer_damage(view, surface_damage);
+#endif
 			/* Add the surface damage to the compositor damage. */
 			pixman_region32_union(&compositor.damage, &compositor.damage,
 			                      surface_damage);
@@ -2051,6 +2088,13 @@ calculate_damage(void)
 
 			pixman_region32_fini(&border_region);
 
+#ifdef ENABLE_DARWIN_FB
+			/* a change of size has its own redraw: what is left is the title strip's own */
+			if (view->border.inwidth || view->border.outwidth)
+				layer_redraw(view);
+			else if (view->decor.damaged)
+				layer_redraw_strip(view);
+#endif
 			view->border.damaged_border1 = false;
 			view->border.damaged_border2 = false;
 			view->decor.damaged = false;
@@ -2118,6 +2162,26 @@ update_screen(struct screen *screen)
 		pixman_region32_fini(&damage);
 		return;
 	}
+
+#ifdef ENABLE_DARWIN_FB
+	if (layers_update(screen)) {
+		struct compositor_view *view;
+		struct timespec now;
+
+		pixman_region32_fini(&damage);
+		/* no flip will come to say so: the layers are on the screen, the clients may draw the next frame */
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		wl_list_for_each(view, &compositor.views, link) {
+			if (view->visible && view->base.screens & target->mask)
+				view_frame(&view->base, (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000));
+		}
+		return;
+	}
+	/* falling back damaged the whole screen */
+	pixman_region32_intersect_rect(&damage, &compositor.damage, geom->x, geom->y, geom->width, geom->height);
+	pixman_region32_translate(&damage, -geom->x, -geom->y);
+	total_damage = wld_surface_damage(target->surface, &damage);
+#endif
 
 	/* check if zoom */
 	if (compositor.zoom != 1.0f) {

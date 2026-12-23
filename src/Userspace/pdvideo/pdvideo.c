@@ -76,6 +76,7 @@ static struct {
 	struct xdg_wm_base *wm;
 	struct zxdg_decoration_manager_v1 *decorations;
 	struct zwp_linux_dmabuf_v1 *dmabuf;
+	struct wl_shm *shm;
 	struct wl_surface *surface;
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
@@ -220,6 +221,35 @@ static void buffer_free(struct buffer *b)
 	memset(b, 0, sizeof(*b));
 }
 
+/* Where the VideoCore composites the windows (the session says so with ARGON_WS_DMABUF=0), the compositor sends their
+ * pictures to the firmware itself and has to read them: shared memory, not a V3D buffer */
+static int buffer_alloc_shm(struct buffer *b)
+{
+	static unsigned int serial;
+	struct wl_shm_pool *pool;
+	char name[32];
+	void *pixels;
+	int fd;
+
+	snprintf(name, sizeof(name), "/pdv.%u.%u", (unsigned)getpid(), ++serial);
+	if ((fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600)) < 0)
+		return -1;
+	shm_unlink(name);
+	if (ftruncate(fd, (off_t)b->size) ||
+	    (pixels = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+		close(fd);
+		return -1;
+	}
+	b->pixels = pixels;
+	pool = wl_shm_create_pool(p.shm, fd, (int32_t)b->size);
+	b->wl = wl_shm_pool_create_buffer(pool, 0, p.width, p.height + BAR, p.width * 4, WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	wl_display_flush(p.display);
+	close(fd);
+	wl_buffer_add_listener(b->wl, &buffer_listener, b);
+	return 0;
+}
+
 /* a V3D buffer of the window's size: mapped here, shared with the compositor */
 static int buffer_alloc(struct buffer *b)
 {
@@ -233,6 +263,14 @@ static int buffer_alloc(struct buffer *b)
 	void *pixels;
 
 	create.size = b->size = (size + 4095) & ~(size_t)4095;
+	const char *dmabuf = getenv("ARGON_WS_DMABUF");
+
+	if (dmabuf && !strcmp(dmabuf, "0") && p.shm) {
+		if (buffer_alloc_shm(b) == 0)
+			return 0;
+		fprintf(stderr, "pdvideo: no shared memory of %zu bytes: %s\n", b->size, strerror(errno));
+		return -1;
+	}
 	if (ioctl(p.drm, DRM_IOCTL_VC4_CREATE_BO, &create))
 		goto bad;
 	b->handle = map.handle = prime.handle = create.handle;
@@ -776,6 +814,8 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *in
 		xdg_wm_base_add_listener(p.wm, &wm_listener, NULL);
 	} else if (!strcmp(interface, zxdg_decoration_manager_v1_interface.name)) {
 		p.decorations = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
+	} else if (!strcmp(interface, wl_shm_interface.name)) {
+		p.shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	} else if (!strcmp(interface, zwp_linux_dmabuf_v1_interface.name) && version >= 3) {
 		p.dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, 3);
 	}

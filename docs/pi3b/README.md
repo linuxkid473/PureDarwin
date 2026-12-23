@@ -117,7 +117,8 @@ playvideo /Users/Shared/video.mp4
 This opens `pdvideo` (branch `pd-arm-pi3b-native-video`), an ordinary window with the film in it and the controls under
 it. The VideoCore decodes H.264 and converts each picture to BGRX at the window's size; the pixels land in a V3D buffer,
 and the compositor gets that buffer as a dma-buf, so the picture is part of the window. There is no sound (the port has
-no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=76` in `config.txt` (see "Memory" below).
+no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=128` in `config.txt` (see
+"Display layers" below).
 
 | Control | On screen | Key |
 |---|---|---|
@@ -498,6 +499,40 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
   passed on behaviour only, no code; the implementer read none of it. Its remaining suggestions are not done:
   asynchronous GPU jobs, write-combined buffers, page flipping.
 
+## Display layers (branch `pd-arm-pi3b-perf`)
+
+The VideoCore's display composites the desktop (`neuswc/libswc/layers_vc4.h`). Each window is a picture the firmware
+holds and an element of its own, through the firmware's `DISP` VCHIQ service. Moving a window changes where its
+element is and draws nothing. A changed window has only its changed rows composed (shadow and rounded corners, on the
+CPU) and sent. On by default when `/dev/pdvchiq` is there; the boot-arg `argon_layers=0` turns it off. What goes
+with it:
+
+* Windows are shared memory, not V3D buffers (`pd-user-session` sets `ARGON_WS_DMABUF=0`, and pdvideo follows it):
+  the compositor cannot read a V3D buffer back fast enough to send it.
+* `gpu_mem=128`. With 76 the firmware ran out of picture memory once a film played.
+* The VCHIQ driver serves several processes, and a command and its bulk transfer go in one ioctl.
+* WindowServer copies the changed rectangles of a window, not their bounding box, and NSTextView's caret redraws only
+  itself. Each blink used to mark the whole text view.
+* Zoom, the selection overlay, or no picture memory left put the screen back on the GPU path until it can return.
+
+Measured on the board at 1920x1080 on 2026-12-24:
+
+| | GPU composited | Layers |
+|---|---|---|
+| Window drag (`PD_DRAG_BENCH=1`) | about 20 frames a second | 52 to 60 |
+| 704x470 film in a window | 24 fps | 24.2 fps, 22 to 27 dropped in 45 s |
+| Compositor time for a typed character, maximised editor | about 35 ms CPU | 3 to 6 ms a frame |
+| Compositor time for a Dock hover (`PD_DOCK_BENCH=1`) | not measured | 2 ms a frame (the Dock's own draw is 11 ms) |
+
+Not 60 frames a second:
+
+* The editor's own drawing of a typed character in a maximised window still takes 20 to 60 ms (AppKit).
+* A change to a whole 1920x1080 window: copying and sending 8 MB takes some 70 ms (memory copies run at about
+  600 MB/s), before the app's own drawing.
+
+Not tried: a real pointer or keyboard (menus, dragging a window with a title strip the compositor draws, title
+buttons), and many large windows at once.
+
 ## Memory (branch `pd-arm-pi3b-perf`)
 
 With the 1080p desktop up (Dock, menu bar, Finder, a Terminal) the board had about 84 MB free. It now has about
@@ -507,7 +542,7 @@ With the 1080p desktop up (Dock, menu bar, Finder, a Terminal) the board had abo
 |---|---|
 | Loader: the initrd the firmware parks at 128 MB stays usable RAM, so the kernel goes at 2 MB instead of 150 MB (`loader/xnu-loader-pi3.patch`) | 148 MB |
 | PDDRMvc4: 32 MB of pool instead of 192, the rest allocated on demand up to the same 192 MB | most of what the desktop does not use |
-| `gpu_mem=76` instead of 128 in `config.txt` | 52 MB |
+| `gpu_mem=76` instead of 128 in `config.txt` (given back for the display layers below) | 52 MB |
 | Dock draws no desktop behind Finder's (a lock in `$XDG_RUNTIME_DIR` tells it) | two full screen windows and a picture |
 | WindowServer frees a still window's spare frames after 3 s | up to 16 MB per full screen window |
 | loginwindow drains the decoded wallpaper | 16 MB |

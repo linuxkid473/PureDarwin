@@ -853,6 +853,10 @@ EOF
     	# no blur behind translucent windows unless the boot-args say argon_blur=1: it costs vc4 several jobs a frame
     	blur=$(echo "$args" | grep -qx argon_blur=1 || echo ARGON_GFX_BLUR=0)
     	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $blur $stats"
+    	# the VideoCore's display composites the windows, each a layer of its own, unless the boot-args say argon_layers=0
+    	if [ -e /dev/pdvchiq ] && ! echo "$args" | grep -qx argon_layers=0; then
+    		NEUSWC_ENV="$NEUSWC_ENV ARGON_LAYERS=1"
+    	fi
     else
     	NEUSWC_ENV="ARGON_GFX=cpu"
     fi
