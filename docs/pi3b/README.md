@@ -220,6 +220,10 @@ own file (`-o UserKnownHostsFile=...`).
 
 The partitions, the boot menu and the scripts are in [`DUALBOOT.md`](DUALBOOT.md).
 
+## Wi-Fi and Bluetooth
+
+Not started. The plan is in [`WIFI-BT-PLAN.md`](WIFI-BT-PLAN.md).
+
 ## Testing the desktop in QEMU
 
 * Boot-arg `argon_gfx=cpu` to see anything: the fake V3D finishes jobs without drawing them.
