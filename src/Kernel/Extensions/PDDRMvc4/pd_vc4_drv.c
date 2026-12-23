@@ -60,7 +60,16 @@ create_bo(struct drm_device *drm, void *data, struct drm_file *file)
 	struct drm_vc4_create_bo *args = data;
 	struct drm_vc4_bo *bo;
 
-	if (args->flags != 0)
+	if (args->flags == VC4_PD_CREATE_SPARE) {
+		struct pd_vc4_dev *v = to_pd_vc4(drm);
+		size_t left;
+
+		mutex_lock(&v->bo_lock);
+		left = (size_t)(v->pool_pages - bitmap_weight(v->pool_map, v->pool_pages)) << PAGE_SHIFT;
+		mutex_unlock(&v->bo_lock);
+		if (left < (size_t)args->size + VC4_PD_SPARE_KEEP)
+			return -ENOMEM;
+	} else if (args->flags != 0)
 		return -EINVAL;
 	bo = pd_vc4_bo_new(to_pd_vc4(drm), args->size, true, true);
 	if (IS_ERR(bo))

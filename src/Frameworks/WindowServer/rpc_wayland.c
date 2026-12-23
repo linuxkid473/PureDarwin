@@ -1363,7 +1363,7 @@ static const struct wl_buffer_listener frameListener = {
 
 // On the Raspberry Pi's VideoCore IV the frames are V3D buffers the compositor samples where they are. As shared
 // memory every changed pixel is copied and tiled by the compositor's CPU: 200 ms for a maximised window at 1080p.
-// Uapi layouts from vc4_drm.h and drm.h (MIT). ARGON_WS_DMABUF=1 turns it on
+// Uapi layouts from vc4_drm.h and drm.h (MIT). ARGON_WS_DMABUF=0 goes back to shared memory
 struct wsVc4Create { uint32_t size, flags, handle, pad; };
 struct wsVc4Map { uint32_t handle, flags; uint64_t offset; };
 struct wsGemClose { uint32_t handle, pad; };
@@ -1397,8 +1397,7 @@ static int vc4Fd(void) {
         struct wsDrmVersion version = { .nameLen = sizeof(name) - 1, .name = name };
 
         wsVc4.fd = -1;
-        // off unless asked for: with the pool full the compositor's own allocation fails and it crashes
-        if (off != NULL && strcmp(off, "1") == 0 && ws.dmabuf != NULL) {
+        if ((off == NULL || strcmp(off, "0") != 0) && ws.dmabuf != NULL) {
             int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 
             if (fd >= 0 && ioctl(fd, WS_DRM_VERSION, &version) == 0 && strcmp(name, "vc4") == 0)
@@ -1420,7 +1419,8 @@ static int frameCreateBuffer(struct wsWindow *window, struct wsFrame *frame, int
     // the V3D reads a linear picture in rows of whole 4 pixel tiles
     size_t pitch = (size_t)((w + 3) & ~3) * 4;
     size_t size = (pitch * (size_t)h + 4095) & ~(size_t)4095;
-    struct wsVc4Create create = { .size = (uint32_t)size };
+    // the flag is VC4_PD_CREATE_SPARE: refused unless the pool has plenty left, and refused by an older driver
+    struct wsVc4Create create = { .size = (uint32_t)size, .flags = 0x80000000u };
     struct wsVc4Map map = { 0 };
     struct wsPrime prime = { .flags = O_CLOEXEC, .fd = -1 };
 
