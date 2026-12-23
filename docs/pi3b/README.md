@@ -114,33 +114,53 @@ QEMU has no V3D, no VCHIQ and no video decoder, so none of the hardware paths ca
 playvideo /Users/Shared/video.mp4
 ```
 
-The VideoCore decodes the film and shows it itself, on a hardware layer laid over a window, so no picture passes through
-the CPU. A black window opens after about 4 s and the film starts in it. It can be dragged; while a menu or another
-window overlaps it, it is black. Closing the window or Ctrl-C stops. There are no playback controls (no pause or seek),
-and no sound: the port has no audio driver. The firmware needs memory for decoding: `gpu_mem=128` in the boot
-partition's `config.txt`.
+This opens `pdvideo` (branch `pd-arm-pi3b-native-video`), an ordinary window with the film in it and the controls under
+it. The VideoCore decodes H.264 and converts each picture to BGRX at the window's size; the pixels land in a V3D buffer,
+and the compositor gets that buffer as a dma-buf, so the picture is part of the window. There is no sound (the port has
+no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=128` in `config.txt`.
 
-| Option | What happens |
+| Control | On screen | Key |
+|---|---|---|
+| Pause, play | button, or click the picture | Space |
+| Seek | click or drag the bar | Left/Right 10 s, Up/Down 60 s, Home |
+| Full screen | | f |
+| Quit | X button, or the window's close button | q, Esc |
+
+A seek lands on a key frame, so it can go several seconds further than asked.
+
+| Option of `playvideo` | What happens |
 |---|---|
-| (none) | hardware layer following a window |
-| `--fullscreen` | hardware layer over the whole screen |
-| `--cpu` | ordinary `ffplay` window, hardware decode, drawn by llvmpipe; `ffplay`'s keys work |
-| `--software` | ordinary `ffplay` window, decoded on the CPU, drawn by the vc4 Mesa |
+| (none) | `pdvideo` window |
+| `--fullscreen` | the VideoCore's own layer over the whole screen, no controls |
+| `--cpu` | `ffplay` window, hardware decode, drawn by llvmpipe |
+| `--software` | `ffplay` window, decoded on the CPU, drawn by the vc4 Mesa |
 
-On the board (720x480 H.264, 25 fps), the windowed layer ran 844 frames at 25 fps with no errors, with `ffmpeg` and the
-`ffplay` that holds the window at about 7% of a core each. Full screen was seen to be smooth. How well the layer tracks
-a dragged window has only been checked in QEMU, for the reported position.
+`pdvideo` also takes `--autoexit`, `--stats`, and `--control`, which reads commands from stdin for tests over SSH: `p`
+pause, `r`/`l` seek, `h` start, `f` full screen, `d` write the window's picture to `/tmp/pdvideo.ppm`, `q`, and
+`size <w> <h>`.
 
-Why not an ordinary window: decoded frames are copied to the CPU, uploaded to the GPU again and composited. With the
-480x320 copy of the test file, over 15 s (about 375 frames):
+#### Measured on the board (720x480 H.264, 25 fps, window 704x502)
 
-| Drawing in an `ffplay` window | Frames dropped |
+With the old driver, the one on the card:
+
+| | |
 |---|---|
-| llvmpipe | about 171 |
-| the same, `SDL_RENDER_VSYNC=0` | about 175 |
-| VideoCore IV | 19 |
+| `playvideo`, 26.3 s | 654 pictures, 24.89 a second, 0 dropped |
+| Conversion and transfer of one picture | 24.5 ms average, 58.7 ms worst |
+| `pdvideo` CPU | 66% of one core |
+| Compositor | 124 to 126 updates in 5 s, 22.6 ms CPU an update |
 
-Sharing decoded frames with the V3D (as Linux does) would give a true window; it is not done.
+* Nearly all of the 24.5 ms is the driver copying the picture out of an uncached buffer (1.35 MB in 22 to 27 ms). The
+  buffer is now cached. **That kernel collection builds but has not been installed or booted.**
+* **Large windows drop pictures with the old driver.** A 37 s run that changed size several times, up to 1024x716,
+  dropped 32. One large window on its own was not measured.
+* Without the window marked opaque the compositor made about 97 updates in 5 s, so one picture in five was not shown.
+* With three buffers the player waited for the compositor to give one back and dropped about one in five; it has four.
+* Before this, `ffplay` in a window dropped 19 of about 375 pictures (480x320, vc4) and 171 with llvmpipe.
+
+Seen in a dump of the window's buffer: the picture, its colours and the control bar. Pause, seek, start, resize and full
+screen were driven with `--control`. **Not tried by anyone:** the pointer and the keys, the title bar, moving,
+overlapping, minimising, and dragging an edge to resize. QEMU cannot show any of this (no VCHIQ, no V3D).
 
 Decoding alone, 200 frames of the 480x320 file with `ffmpeg -benchmark`:
 
@@ -167,9 +187,9 @@ ffmpeg -c:v h264 -i video.mp4 -frames:v 100 -an -pix_fmt yuv420p -f md5 -
 |---|---|
 | VCHIQ, one service at a time, `/dev/pdvchiq` | `src/Kernel/Extensions/PDBcm2835VCHIQ` (MIT; protocol after FreeBSD's BSD-licensed vchiq). Idle until opened; boot-arg `pdvchiq=0` removes it. The device node is made by a thread that waits for `IOBSD`: devfs is not ready when the driver starts. |
 | Decoder `h264_pdvc` in FFmpeg | `nix/pkgs/apps/patches/ffmpeg-pdvcdec.c` (MIT; message layouts after the Raspberry Pi `userland` MMAL headers, BSD-3-Clause). No fallback to software: it fails if the firmware does. |
-| Layer output | decoder option `-overlay 1`: the output port is opaque (`OPQV`), each picture's handle goes to `ril.video_render` at its time. The caller gets blank frames. |
-| Window following | `neuswc` writes `x y width height visible` for the window titled `pd-video` to `<socket dir>/pd-video`; `-overlay_follow <that file>` moves the layer (`MMAL_PARAMETER_DISPLAYREGION`). |
-| Player | `/usr/bin/playvideo`, written by `nix/arm64.nix` |
+| Layer output | decoder option `-overlay 1`: the output port is opaque (`OPQV`), each picture's handle goes to `ril.video_render` at its time. The caller gets blank frames. Used by `playvideo --fullscreen`. |
+| Window player | `src/Userspace/pdvideo` (`mmal.c` and `mmal.h` MIT, `pdvideo.c` MPL-2.0 OR BSD-2-Clause), `nix/pkgs/apps/pdvideo.nix`. Opaque pictures go to `ril.isp`, whose BGRX output is received into a vc4 buffer object. FFmpeg (LGPL) only reads the file. |
+| Command | `/usr/bin/playvideo`, written by `nix/arm64.nix` |
 
 Two faults found on the way, both fixed: after an error FFmpeg kept calling the decoder for ever (it now ends the
 stream), and in layer mode a burst of pictures overflowed the queue of blank frames ("invalid data found").
@@ -193,7 +213,8 @@ per-job lines give flushed KB and time spent waiting for the vertical blank (`su
 ### Still open
 
 * Tearing, selection lag and menu lag have not been reported on since the change.
-* Video: no seek or pause; the layer covers the window's rounded bottom corners.
+* Video: the cached driver buffer on the board; a large window's frame rate after it; a by-hand check of the controls.
+  The `pdvideo` package builds and the changed decoder compiles; the whole image was not built with them.
 * Window dragging has not been measured against Linux on the same board, which was the aim.
 * Keyboard, mouse and Raspberry Pi OS have not been re-checked item by item after the update. Ethernet and SSH work.
 
