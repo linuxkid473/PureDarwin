@@ -197,6 +197,21 @@ per-job lines give flushed KB and time spent waiting for the vertical blank (`su
 * Window dragging has not been measured against Linux on the same board, which was the aim.
 * Keyboard, mouse and Raspberry Pi OS have not been re-checked item by item after the update. Ethernet and SSH work.
 
+## Restart and power off
+
+The Pi 3 has no PSCI, so `reboot(2)` unmounted everything, had no way to reset the board and ended in the panic
+`Halt/Restart Timed Out`. `PDArmPlatformExpert` now uses the BCM2837 watchdog (`PM_RSTC`, `PM_RSTS`, `PM_WDOG`):
+
+* Restart clears the partition number in `PM_RSTS` and does a full reset, so a dual-boot card returns to its menu.
+* Power off sets partition 63, which tells the firmware to stay halted.
+* A panic does not reset: it stays on the screen.
+
+`shutdown -r` was seen to restart in QEMU. Power off, the menu bar's Restart and Shut Down, and all of it on the
+board are **not verified**.
+
+A card can be updated from a running PureDarwin: `sudo mount -t msdos /dev/disk0s4 DIR`, then replace
+`EFI/BOOT/kernel` inside `initrd.cpio`, keeping the old file.
+
 ## Updating a card without reflashing
 
 Only what changed needs writing, and the account and files on the card stay.
