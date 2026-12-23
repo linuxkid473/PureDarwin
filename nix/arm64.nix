@@ -847,20 +847,47 @@ EOF
     fi
     NEUSWC_LOG=/var/log/neuswc.log
     EOF
-    # playvideo [--software] <H.264 file>: ffplay (LGPL) in a window, decoding on the VideoCore IV. There is no
-    # fallback: --software asks for the CPU decoder. No audio: the pi has no sound driver
+    # playvideo [--fullscreen] <H.264 file>: decoded and shown by the VideoCore IV, which lays the film over a window
+    # the compositor reports the place of, so no picture passes through the cpu. --cpu and --software play in an
+    # ordinary ffplay window instead. There is no fallback. No audio: the pi has no sound driver
     cat > $out/usr/bin/playvideo <<'EOF'
     #!/bin/sh
-    dec="-vcodec h264_pdvc"
-    gpu=1
-    while :; do case $1 in --software) dec=; shift;; --cpu) gpu=; shift;; --gpu) shift;; *) break;; esac; done
-    [ -n "$1" ] || { echo "usage: playvideo [--software] [--cpu] <file> [ffplay options]"; exit 2; }
+    mode=window
+    while :; do case $1 in
+        --fullscreen) mode=full; shift;;
+        --window) shift;;
+        --cpu) mode=cpu; shift;;
+        --software) mode=software; shift;;
+        *) break;;
+    esac; done
+    [ -n "$1" ] || { echo "usage: playvideo [--fullscreen] [--cpu] [--software] <file> [options]"; exit 2; }
     f=$1
     shift
-    # the vc4 Mesa draws the picture: on the pi 3 it drops about 5% of 480x320 frames, drawing on the cpu
-    # (--cpu) close to half
-    if [ -n "$gpu" ]; then export DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa; else export LIBGL_ALWAYS_SOFTWARE=1; fi
-    SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats $dec "$@" "$f"
+    case $mode in
+    cpu) LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats -vcodec h264_pdvc "$@" "$f";;
+    software) DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats "$@" "$f";;
+    full) exec ffmpeg -hide_banner -v error -stats -c:v h264_pdvc -overlay 1 -i "$f" -an "$@" -f null -;;
+    esac
+    size=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$f")
+    [ -n "$size" ] || { echo "playvideo: no video in $f"; exit 1; }
+    case $WAYLAND_DISPLAY in /*) dir=''${WAYLAND_DISPLAY%/*};; *) dir=$XDG_RUNTIME_DIR;; esac
+    # the window: black, one picture a second, the film lies over it
+    DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa SDL_VIDEODRIVER=wayland ffplay -v quiet -window_title pd-video \
+        -probesize 32 -analyzeduration 0 -f rawvideo -pixel_format bgr0 -video_size "$size" -framerate 1 -i /dev/zero </dev/null &
+    w=$!
+    v=
+    trap 'kill $w $v 2>/dev/null' EXIT INT TERM
+    # the window takes some seconds to open: the film waits for it
+    n=0
+    while [ $n -lt 60 ]; do
+        read -r x y ww hh shown 2>/dev/null <"$dir/pd-video" && [ "$ww" != 0 ] && break
+        kill -0 $w 2>/dev/null || { echo "playvideo: no window"; exit 1; }
+        sleep 0.5; n=$((n+1))
+    done
+    ffmpeg -hide_banner -nostdin -v error -c:v h264_pdvc -overlay 1 -overlay_follow "$dir/pd-video" -i "$f" -an "$@" -f null - &
+    v=$!
+    echo "playing: close the window or press Ctrl-C to stop"
+    while kill -0 $w 2>/dev/null && kill -0 $v 2>/dev/null; do sleep 1; done
     EOF
     chmod +x $out/usr/bin/playvideo
     cat > $out/usr/bin/gpuinfo <<'EOF'

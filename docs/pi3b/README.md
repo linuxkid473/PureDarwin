@@ -114,19 +114,33 @@ QEMU has no V3D, no VCHIQ and no video decoder, so none of the hardware paths ca
 playvideo /Users/Shared/video.mp4
 ```
 
-`playvideo` runs `ffplay` with the VideoCore H.264 decoder and draws with the vc4 Mesa (`--cpu` draws with llvmpipe,
-`--software` decodes on the CPU, `q` quits). The port has no audio driver, so it plays silently. The firmware needs memory
-for decoding: `gpu_mem=128` in the boot partition's `config.txt`.
+The VideoCore decodes the film and shows it itself, on a hardware layer laid over a window, so no picture passes through
+the CPU. A black window opens after about 4 s and the film starts in it. It can be dragged; while a menu or another
+window overlaps it, it is black. Closing the window or Ctrl-C stops. There are no playback controls (no pause or seek),
+and no sound: the port has no audio driver. The firmware needs memory for decoding: `gpu_mem=128` in the boot
+partition's `config.txt`.
 
-The test file was H.264 Main, 480x320, 25 fps. Drawing is what decides whether it plays smoothly:
-
-| 15 s of playback, about 375 frames | Frames dropped |
+| Option | What happens |
 |---|---|
-| drawn by llvmpipe (`--cpu`) | about 171 |
-| the same, `SDL_RENDER_VSYNC=0` | about 175 |
-| drawn by the VideoCore IV (the default) | 19 |
+| (none) | hardware layer following a window |
+| `--fullscreen` | hardware layer over the whole screen |
+| `--cpu` | ordinary `ffplay` window, hardware decode, drawn by llvmpipe; `ffplay`'s keys work |
+| `--software` | ordinary `ffplay` window, decoded on the CPU, drawn by the vc4 Mesa |
 
-The first try was 720x480 drawn on the CPU and dropped most frames. 720x480 drawn by the V3D has not been timed.
+On the board (720x480 H.264, 25 fps), the windowed layer ran 844 frames at 25 fps with no errors, with `ffmpeg` and the
+`ffplay` that holds the window at about 7% of a core each. Full screen was seen to be smooth. How well the layer tracks
+a dragged window has only been checked in QEMU, for the reported position.
+
+Why not an ordinary window: decoded frames are copied to the CPU, uploaded to the GPU again and composited. With the
+480x320 copy of the test file, over 15 s (about 375 frames):
+
+| Drawing in an `ffplay` window | Frames dropped |
+|---|---|
+| llvmpipe | about 171 |
+| the same, `SDL_RENDER_VSYNC=0` | about 175 |
+| VideoCore IV | 19 |
+
+Sharing decoded frames with the V3D (as Linux does) would give a true window; it is not done.
 
 Decoding alone, 200 frames of the 480x320 file with `ffmpeg -benchmark`:
 
@@ -153,7 +167,12 @@ ffmpeg -c:v h264 -i video.mp4 -frames:v 100 -an -pix_fmt yuv420p -f md5 -
 |---|---|
 | VCHIQ, one service at a time, `/dev/pdvchiq` | `src/Kernel/Extensions/PDBcm2835VCHIQ` (MIT; protocol after FreeBSD's BSD-licensed vchiq). Idle until opened; boot-arg `pdvchiq=0` removes it. The device node is made by a thread that waits for `IOBSD`: devfs is not ready when the driver starts. |
 | Decoder `h264_pdvc` in FFmpeg | `nix/pkgs/apps/patches/ffmpeg-pdvcdec.c` (MIT; message layouts after the Raspberry Pi `userland` MMAL headers, BSD-3-Clause). No fallback to software: it fails if the firmware does. |
+| Layer output | decoder option `-overlay 1`: the output port is opaque (`OPQV`), each picture's handle goes to `ril.video_render` at its time. The caller gets blank frames. |
+| Window following | `neuswc` writes `x y width height visible` for the window titled `pd-video` to `<socket dir>/pd-video`; `-overlay_follow <that file>` moves the layer (`MMAL_PARAMETER_DISPLAYREGION`). |
 | Player | `/usr/bin/playvideo`, written by `nix/arm64.nix` |
+
+Two faults found on the way, both fixed: after an error FFmpeg kept calling the decoder for ever (it now ends the
+stream), and in layer mode a burst of pictures overflowed the queue of blank frames ("invalid data found").
 
 No GPL Linux driver was read for any of this.
 
@@ -174,6 +193,7 @@ per-job lines give flushed KB and time spent waiting for the vertical blank (`su
 ### Still open
 
 * Tearing, selection lag and menu lag have not been reported on since the change.
+* Video: no seek or pause; the layer covers the window's rounded bottom corners.
 * Window dragging has not been measured against Linux on the same board, which was the aim.
 * Keyboard, mouse and Raspberry Pi OS have not been re-checked item by item after the update. Ethernet and SSH work.
 
@@ -193,7 +213,7 @@ Only what changed needs writing, and the account and files on the card stay.
 To compare with what a card has now, keep the delta you last applied; the next one only needs the entries that differ.
 
 A single file can also be replaced over SSH: PureDarwin runs `sshd`, so `scp` it to `/tmp` and `sudo cp` it into place.
-The image has no `base64`. PureDarwin's SSH host key differs from Raspberry Pi OS's on the same address: keep it in its
+The image has no `base64`. `sudo` asked no password on the test card, so an SSH key to that account is full root. PureDarwin's SSH host key differs from Raspberry Pi OS's on the same address: keep it in its
 own file (`-o UserKnownHostsFile=...`).
 
 ## Dual boot with Raspberry Pi OS

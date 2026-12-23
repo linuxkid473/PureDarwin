@@ -8,11 +8,19 @@
  * pointer in a message is a 32-bit field here.
  *
  * Decoder "h264_pdvc". There is no software fallback: it either decodes on the VideoCore or fails.
+ *
+ * With the option "overlay" the pictures never come to the ARM: the decoder's output is opaque (a short handle per
+ * picture), each one is passed to the firmware's "ril.video_render", which shows it full screen on a hardware layer
+ * over the framebuffer, at the picture's own time. The frames returned to the caller are then blank.
+ *
+ * "overlay_follow" names a file holding "x y width height visible", which the compositor keeps current for the
+ * player's window: the layer is moved, shown and hidden to match.
  */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -20,6 +28,8 @@
 #include <inttypes.h>
 
 #include "libavutil/avstring.h"
+#include "libavutil/opt.h"
+#include "libavutil/time.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "avcodec.h"
@@ -31,6 +41,7 @@
 #define MAGIC           FOURCC('m', 'm', 'a', 'l')
 #define ENC_H264        FOURCC('H', '2', '6', '4')
 #define ENC_I420        FOURCC('I', '4', '2', '0')
+#define ENC_OPAQUE      FOURCC('O', 'P', 'Q', 'V')
 #define EVENT_FORMAT    FOURCC('E', 'F', 'C', 'H')
 #define EVENT_ERROR     FOURCC('E', 'R', 'R', 'O')
 
@@ -132,6 +143,26 @@ typedef struct DriverBuffer {
     uint32_t magic, component, port, client_context;
 } DriverBuffer;
 
+/* MMAL_PARAMETER_DISPLAYREGION on the renderer's input port */
+typedef struct DisplayRegion {
+    uint32_t id, size, set, display_num, fullscreen, transform;
+    int32_t x, y, width, height, src_x, src_y, src_width, src_height;
+    uint32_t noaspect, mode, pixel_x, pixel_y;
+    int32_t layer;
+    uint32_t copyprotect, alpha;
+} DisplayRegion;
+
+typedef struct MsgParamSet {
+    MsgHeader h;
+    uint32_t component, handle;
+    DisplayRegion region;
+} MsgParamSet;
+
+#define PARAM_DISPLAYREGION (2u << 16)
+#define SET_FULLSCREEN  2u
+#define SET_DEST_RECT   8u
+#define SET_ALPHA       0x400u
+
 typedef struct MsgBuffer {
     MsgHeader h;
     DriverBuffer drv, ref;
@@ -160,11 +191,12 @@ _Static_assert(sizeof(MsgPortSet) == 304, "firmware layout");
 _Static_assert(sizeof(MsgPortInfo) == 316, "firmware layout");
 _Static_assert(sizeof(MsgPortAction) == 100, "firmware layout");
 _Static_assert(sizeof(MsgBuffer) == 296, "firmware layout");
+_Static_assert(sizeof(DisplayRegion) == 84, "firmware layout");
 
 #define MAX_BUFFERS 8
 
 typedef struct PortState {
-    uint32_t handle;
+    uint32_t component, handle;
     int enabled, num;
     uint32_t size;
     MsgPortInfo info;
@@ -176,13 +208,19 @@ typedef struct Ready {
 } Ready;
 
 typedef struct PDVCContext {
+    const AVClass *class;
+    int overlay;
+    char *follow;
+    int region[5];
+    PortState render;
+    int64_t clock_start, pts_start;
     int fd;
     uint32_t component, cookie;
     PortState in, out;
     int in_free[MAX_BUFFERS], n_in_free;
     Ready ready[MAX_BUFFERS];
     int ready_head, ready_count;
-    int format_changed, eos_sent, eos_seen, failed, started;
+    int format_changed, eos_sent, eos_seen, failed, given_up, started;
     AVPacket *pkt;
     uint8_t *staging;
     unsigned staging_size;
@@ -242,7 +280,7 @@ static int submit(AVCodecContext *avctx, PortState *port, int index, const uint8
 
     fill_header(s, &m.h, W_BUFFER_FROM_HOST);
     m.drv.magic = MAGIC;
-    m.drv.component = s->component;
+    m.drv.component = port->component;
     m.drv.port = port->handle;
     m.drv.client_context = index + 1;
     m.data = index + 1;
@@ -268,6 +306,83 @@ static int submit(AVCodecContext *avctx, PortState *port, int index, const uint8
     return bulk(avctx, PDVCHIQ_BULK_TX, s->staging, send);
 }
 
+/* puts the layer where the file says the window is. Sent without waiting: the answer is only a status */
+static int follow(AVCodecContext *avctx)
+{
+    PDVCContext *s = avctx->priv_data;
+    MsgParamSet m = { .component = s->render.component, .handle = s->render.handle };
+    int r[5] = { 0 }, n = 0;
+    FILE *f = fopen(s->follow, "r");
+
+    if (f) {
+        n = fscanf(f, "%d %d %d %d %d", &r[0], &r[1], &r[2], &r[3], &r[4]);
+        fclose(f);
+    }
+    if (n != 5 || r[2] <= 0 || r[3] <= 0)
+        memset(r, 0, sizeof(r));
+    if (!memcmp(r, s->region, sizeof(r)))
+        return 0;
+    memcpy(s->region, r, sizeof(r));
+    fill_header(s, &m.h, W_PARAM_SET);
+    m.region.id = PARAM_DISPLAYREGION;
+    m.region.size = sizeof(m.region);
+    m.region.set = SET_ALPHA;
+    if (r[4]) {
+        m.region.set |= SET_FULLSCREEN | SET_DEST_RECT;
+        m.region.x = r[0];
+        m.region.y = r[1];
+        m.region.width = r[2];
+        m.region.height = r[3];
+        m.region.alpha = 255;
+    }
+    return send_msg(avctx, &m, sizeof(m));
+}
+
+/* shows one opaque picture at its time. The renderer's buffer has the same index as the decoder's, which gets its
+ * buffer back only when the renderer has let go of it */
+static int show(AVCodecContext *avctx, const MsgBuffer *picture, int index)
+{
+    PDVCContext *s = avctx->priv_data;
+    MsgBuffer m = { 0 };
+
+    if (!picture->payload_in_message || picture->payload_in_message > sizeof(m.short_data)) {
+        s->failed = 1;
+        av_log(avctx, AV_LOG_ERROR, "VideoCore: a picture of %u bytes is not an opaque handle\n", picture->length);
+        return AVERROR_INVALIDDATA;
+    }
+    if (picture->pts != AV_NOPTS_VALUE && avctx->pkt_timebase.num > 0) {
+        int64_t now = av_gettime_relative(), due;
+
+        if (s->pts_start == AV_NOPTS_VALUE) {
+            s->pts_start = picture->pts;
+            s->clock_start = now;
+        }
+        due = s->clock_start + av_rescale_q(picture->pts - s->pts_start, avctx->pkt_timebase, AV_TIME_BASE_Q);
+        if (due - now > 0 && due - now < 1000000)
+            av_usleep(due - now);
+        else if (now - due > 200000 || due - now >= 1000000) { /* stalled or jumped: the clock starts again here */
+            s->pts_start = picture->pts;
+            s->clock_start = now;
+        }
+    }
+    if (s->follow && follow(avctx) < 0)
+        return AVERROR_EXTERNAL;
+    fill_header(s, &m.h, W_BUFFER_FROM_HOST);
+    m.drv.magic = MAGIC;
+    m.drv.component = s->render.component;
+    m.drv.port = s->render.handle;
+    m.drv.client_context = index + 1;
+    m.data = index + 1;
+    m.alloc_size = s->render.size;
+    m.length = picture->length;
+    m.flags = picture->flags & ~FLAG_EOS;
+    m.pts = picture->pts;
+    m.dts = picture->dts;
+    m.payload_in_message = picture->payload_in_message;
+    memcpy(m.short_data, picture->short_data, picture->payload_in_message);
+    return send_msg(avctx, &m, sizeof(m));
+}
+
 /* the decoded picture in the staging buffer: planar 4:2:0, padded to the port's width and height */
 static int queue_frame(AVCodecContext *avctx, const MsgBuffer *m, int index)
 {
@@ -280,9 +395,12 @@ static int queue_frame(AVCodecContext *avctx, const MsgBuffer *m, int index)
     AVFrame *frame;
     int ret;
 
-    if (w <= 0 || h <= 0 || w > stride || h > rows || (size_t)stride * rows * 3 / 2 > m->length ||
-        s->ready_count >= MAX_BUFFERS)
+    if (w <= 0 || h <= 0 || w > stride || h > rows || (!s->overlay && (size_t)stride * rows * 3 / 2 > m->length))
         return AVERROR_INVALIDDATA;
+    /* overlaying, the renderer frees buffers whether or not the caller has taken its blank frames: one too many is
+     * simply not returned, the picture has been shown */
+    if (s->ready_count >= MAX_BUFFERS)
+        return s->overlay ? 0 : AVERROR_INVALIDDATA;
     if ((avctx->width != w || avctx->height != h) && (ret = ff_set_dimensions(avctx, w, h)) < 0)
         return ret;
     avctx->pix_fmt = AV_PIX_FMT_YUV420P;
@@ -292,6 +410,8 @@ static int queue_frame(AVCodecContext *avctx, const MsgBuffer *m, int index)
         av_frame_free(&frame);
         return ret;
     }
+    if (s->overlay)
+        goto queued;
     src[0] = s->staging;
     src[1] = src[0] + (size_t)stride * rows;
     src[2] = src[1] + (size_t)(stride / 2) * (rows / 2);
@@ -301,6 +421,7 @@ static int queue_frame(AVCodecContext *avctx, const MsgBuffer *m, int index)
         av_image_copy_plane(frame->data[p], frame->linesize[p], src[p], stride >> shift,
                             AV_CEIL_RSHIFT(w, shift), AV_CEIL_RSHIFT(h, shift));
     }
+queued:
     frame->pts = m->pts;
     frame->pkt_dts = m->dts;
     if (m->flags & FLAG_CORRUPTED)
@@ -326,6 +447,9 @@ static int handle_buffer(AVCodecContext *avctx, const MsgBuffer *m)
 
     if (index < 0 || index >= MAX_BUFFERS)
         return AVERROR_INVALIDDATA;
+    /* the renderer is done with a picture (no bytes come back): the decoder may fill that buffer again */
+    if (s->overlay && m->drv.component == s->render.component)
+        return s->out.enabled && !s->eos_seen ? output_submit(avctx, index) : 0;
     if (!m->is_zero_copy && (m->length || (m->flags & FLAG_EOS))) {
         uint32_t len = FFALIGN(m->length, 4);
 
@@ -354,12 +478,14 @@ static int handle_buffer(AVCodecContext *avctx, const MsgBuffer *m)
     if (!s->out.enabled)
         return 0;
     if (m->length) {
+        if (s->overlay && (ret = show(avctx, m, index)) < 0)
+            return ret;
         if ((ret = queue_frame(avctx, m, index)) < 0) {
             av_log(avctx, AV_LOG_ERROR, "unusable picture of %u bytes, %ux%u\n", m->length, s->out.info.es.width,
                    s->out.info.es.height);
             return ret;
         }
-        return 0; /* the buffer goes back when its frame is taken */
+        return 0; /* the buffer goes back when its frame is taken, or shown */
     }
     return m->flags & FLAG_EOS ? 0 : output_submit(avctx, index);
 }
@@ -448,7 +574,7 @@ static int status_of(AVCodecContext *avctx, uint32_t status, const char *what)
 static int port_get(AVCodecContext *avctx, PortState *p, int type)
 {
     PDVCContext *s = avctx->priv_data;
-    MsgPortGet m = { .component = s->component, .port_type = type };
+    MsgPortGet m = { .component = p->component, .port_type = type };
     int ret;
 
     fill_header(s, &m.h, W_PORT_INFO_GET);
@@ -461,7 +587,7 @@ static int port_get(AVCodecContext *avctx, PortState *p, int type)
 static int port_set(AVCodecContext *avctx, PortState *p, int type)
 {
     PDVCContext *s = avctx->priv_data;
-    MsgPortSet m = { .component = s->component, .port_type = type };
+    MsgPortSet m = { .component = p->component, .port_type = type };
     MsgPortInfo reply;
     int ret;
 
@@ -482,7 +608,7 @@ static int port_set(AVCodecContext *avctx, PortState *p, int type)
 static int port_action(AVCodecContext *avctx, PortState *p, int action)
 {
     PDVCContext *s = avctx->priv_data;
-    MsgPortAction m = { .component = s->component, .handle = p->handle, .action = action };
+    MsgPortAction m = { .component = p->component, .handle = p->handle, .action = action };
     MsgReply reply;
     int ret;
 
@@ -518,20 +644,33 @@ static int output_start(AVCodecContext *avctx)
 
     if (p->enabled && (ret = port_action(avctx, p, ACTION_DISABLE)) < 0)
         return ret;
+    if (s->render.enabled && (ret = port_action(avctx, &s->render, ACTION_DISABLE)) < 0)
+        return ret;
     if ((ret = port_get(avctx, p, PORT_OUTPUT)) < 0)
         return ret;
-    p->info.format.encoding = ENC_I420;
+    p->info.format.encoding = s->overlay ? ENC_OPAQUE : ENC_I420;
     p->info.format.encoding_variant = 0;
     if ((ret = port_set(avctx, p, PORT_OUTPUT)) < 0 || (ret = port_get(avctx, p, PORT_OUTPUT)) < 0)
         return ret;
     port_buffers(p, 3, 0);
     if ((ret = port_set(avctx, p, PORT_OUTPUT)) < 0 || (ret = port_action(avctx, p, ACTION_ENABLE)) < 0)
         return ret;
+    if (s->overlay) {
+        if ((ret = port_get(avctx, &s->render, PORT_INPUT)) < 0)
+            return ret;
+        s->render.info.format = p->info.format;
+        s->render.info.es = p->info.es;
+        s->render.info.port.buffer_num = s->render.num = p->num;
+        s->render.info.port.buffer_size = s->render.size = p->size;
+        if ((ret = port_set(avctx, &s->render, PORT_INPUT)) < 0 ||
+            (ret = port_action(avctx, &s->render, ACTION_ENABLE)) < 0)
+            return ret;
+    }
     for (int i = 0; i < p->num; i++) {
         int held = 0;
 
         for (int j = 0; j < s->ready_count; j++)
-            held |= s->ready[(s->ready_head + j) % MAX_BUFFERS].buffer == i;
+            held |= !s->overlay && s->ready[(s->ready_head + j) % MAX_BUFFERS].buffer == i;
         if (!held && (ret = output_submit(avctx, i)) < 0)
             return ret;
     }
@@ -558,14 +697,43 @@ static void component_stop(AVCodecContext *avctx)
     s->started = 0;
 }
 
+/* creates a component by name, leaving its handle in *component */
+static int component_create(AVCodecContext *avctx, const char *name, uint32_t client, uint32_t *component)
+{
+    PDVCContext *s = avctx->priv_data;
+    MsgCreate create = { 0 };
+    MsgCreateReply created;
+    int ret;
+
+    fill_header(s, &create.h, W_COMPONENT_CREATE);
+    create.client_component = client;
+    av_strlcpy(create.name, name, sizeof(create.name));
+    create.pid = getpid();
+    if ((ret = call(avctx, &create, sizeof(create), &created, sizeof(created), "component create")) < 0 ||
+        (ret = status_of(avctx, created.status, name)) < 0)
+        return ret;
+    *component = created.component;
+    return 0;
+}
+
+static int component_enable(AVCodecContext *avctx, uint32_t component, const char *name)
+{
+    PDVCContext *s = avctx->priv_data;
+    MsgComponent enable = { 0 };
+    MsgReply reply;
+    int ret;
+
+    fill_header(s, &enable.h, W_COMPONENT_ENABLE);
+    enable.component = component;
+    if ((ret = call(avctx, &enable, sizeof(enable), &reply, sizeof(reply), "component enable")) < 0)
+        return ret;
+    return status_of(avctx, reply.status, name);
+}
+
 static int component_start(AVCodecContext *avctx)
 {
     PDVCContext *s = avctx->priv_data;
     struct pdvchiq_open open_service = { PDVCHIQ_FOURCC('m', 'm', 'a', 'l'), 16, 10 };
-    MsgCreate create = { 0 };
-    MsgCreateReply created;
-    MsgComponent enable = { 0 };
-    MsgReply reply;
     int ret;
 
     s->fd = open(PDVCHIQ_DEVICE, O_RDWR);
@@ -581,17 +749,17 @@ static int component_start(AVCodecContext *avctx)
         return ret;
     }
     s->n_in_free = s->ready_head = s->ready_count = 0;
-    s->format_changed = s->eos_sent = s->eos_seen = s->failed = 0;
-    s->in.enabled = s->out.enabled = 0;
+    s->format_changed = s->eos_sent = s->eos_seen = s->failed = s->given_up = 0;
+    s->in.enabled = s->out.enabled = s->render.enabled = 0;
+    s->pts_start = AV_NOPTS_VALUE;
+    memset(s->region, 0xff, sizeof(s->region)); /* nothing sent yet: the first look sets the layer */
 
-    fill_header(s, &create.h, W_COMPONENT_CREATE);
-    create.client_component = 1;
-    av_strlcpy(create.name, "ril.video_decode", sizeof(create.name));
-    create.pid = getpid();
-    if ((ret = call(avctx, &create, sizeof(create), &created, sizeof(created), "component create")) < 0 ||
-        (ret = status_of(avctx, created.status, "creating the video decoder")) < 0)
+    if ((ret = component_create(avctx, "ril.video_decode", 1, &s->component)) < 0)
         return ret;
-    s->component = created.component;
+    s->in.component = s->out.component = s->component;
+    if (s->overlay && ((ret = component_create(avctx, "ril.video_render", 2, &s->render.component)) < 0 ||
+                       (ret = component_enable(avctx, s->render.component, "enabling the video renderer")) < 0))
+        return ret;
 
     if ((ret = port_get(avctx, &s->in, PORT_INPUT)) < 0)
         return ret;
@@ -605,10 +773,7 @@ static int component_start(AVCodecContext *avctx)
     if ((ret = port_set(avctx, &s->in, PORT_INPUT)) < 0)
         return ret;
 
-    fill_header(s, &enable.h, W_COMPONENT_ENABLE);
-    enable.component = s->component;
-    if ((ret = call(avctx, &enable, sizeof(enable), &reply, sizeof(reply), "component enable")) < 0 ||
-        (ret = status_of(avctx, reply.status, "enabling the video decoder")) < 0 ||
+    if ((ret = component_enable(avctx, s->component, "enabling the video decoder")) < 0 ||
         (ret = port_action(avctx, &s->in, ACTION_ENABLE)) < 0)
         return ret;
     for (int i = 0; i < s->in.num; i++)
@@ -661,16 +826,18 @@ static int send_packet(AVCodecContext *avctx)
     return ret;
 }
 
-static int pdvc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+static int receive(AVCodecContext *avctx, AVFrame *frame)
 {
     PDVCContext *s = avctx->priv_data;
     int ret;
 
     for (;;) {
-        /* whatever has arrived */
-        while ((ret = pump(avctx, 0, 0, NULL, 0)) >= 0)
+        /* whatever has arrived. Overlaying, a blank frame is handed over as soon as there is one: the renderer
+         * and the decoder can keep each other busy for as long as pictures are due */
+        ret = 0;
+        while (!(s->overlay && s->ready_count) && (ret = pump(avctx, 0, 0, NULL, 0)) >= 0)
             ;
-        if (ret != AVERROR(ETIMEDOUT))
+        if (ret < 0 && ret != AVERROR(ETIMEDOUT))
             return ret;
         if (s->failed)
             return AVERROR_EXTERNAL;
@@ -683,7 +850,7 @@ static int pdvc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             s->ready_count--;
             av_frame_move_ref(frame, r.frame);
             av_frame_free(&r.frame);
-            if (!s->eos_seen && (ret = output_submit(avctx, r.buffer)) < 0)
+            if (!s->overlay && !s->eos_seen && (ret = output_submit(avctx, r.buffer)) < 0)
                 return ret;
             return 0;
         }
@@ -713,6 +880,20 @@ static int pdvc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     }
 }
 
+/* a failure is reported once and then ends the stream: a caller that carries on after errors would spin */
+static int pdvc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+{
+    PDVCContext *s = avctx->priv_data;
+    int ret;
+
+    if (s->given_up)
+        return AVERROR_EOF;
+    ret = receive(avctx, frame);
+    if (ret < 0 && ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
+        s->given_up = 1;
+    return ret;
+}
+
 static void pdvc_flush(AVCodecContext *avctx)
 {
     PDVCContext *s = avctx->priv_data;
@@ -735,12 +916,28 @@ static av_cold int pdvc_close(AVCodecContext *avctx)
     return 0;
 }
 
+static const AVOption pdvc_options[] = {
+    { "overlay", "show the pictures on the VideoCore's own layer, full screen", offsetof(PDVCContext, overlay),
+      AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM },
+    { "overlay_follow", "file with the window the layer follows", offsetof(PDVCContext, follow),
+      AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM },
+    { NULL },
+};
+
+static const AVClass pdvc_class = {
+    .class_name = "h264_pdvc",
+    .item_name  = av_default_item_name,
+    .option     = pdvc_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
 const FFCodec ff_h264_pdvc_decoder = {
     .p.name         = "h264_pdvc",
     CODEC_LONG_NAME("H.264 on the VideoCore IV (PureDarwin)"),
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_H264,
     .priv_data_size = sizeof(PDVCContext),
+    .p.priv_class   = &pdvc_class,
     .init           = pdvc_init,
     .close          = pdvc_close,
     .flush          = pdvc_flush,
