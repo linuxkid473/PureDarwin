@@ -20,7 +20,8 @@ struct drm_vc4_pd_scanout {
 // drm_vc4_create_bo.flags: only if plenty of the pool stays free afterwards, for a buffer its client can do without.
 // The compositor must never be refused one (vc4 Mesa crashes), and it takes a copy of each picture shown to it
 #define VC4_PD_CREATE_SPARE	0x80000000u
-#define VC4_PD_SPARE_KEEP	(96u << 20)
+// the low 16 bits of such flags are the MB to leave free, 0 for this many
+#define VC4_PD_SPARE_KEEP_MB	96u
 
 #define VC4_PD_CURSOR_IMAGE	1	// pixels (width * height words), width, height, hot_x, hot_y are set
 #define VC4_PD_CURSOR_STATE	2	// visible, x, y (where the hot spot goes, in screen pixels) are set

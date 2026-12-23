@@ -1419,15 +1419,20 @@ static int frameCreateBuffer(struct wsWindow *window, struct wsFrame *frame, int
     // the V3D reads a linear picture in rows of whole 4 pixel tiles
     size_t pitch = (size_t)((w + 3) & ~3) * 4;
     size_t size = (pitch * (size_t)h + 4095) & ~(size_t)4095;
-    // the flag is VC4_PD_CREATE_SPARE: refused unless the pool has plenty left, and refused by an older driver
-    struct wsVc4Create create = { .size = (uint32_t)size, .flags = 0x80000000u };
+    // the flag is VC4_PD_CREATE_SPARE with the MB of pool to leave for the compositor: the desktop's own use was
+    // 90 of 192 MB at 1080p. An older driver refuses it
+    struct wsVc4Create create = { .size = (uint32_t)size, .flags = 0x80000000u | 56u };
     struct wsVc4Map map = { 0 };
     struct wsPrime prime = { .flags = O_CLOEXEC, .fd = -1 };
 
     // only ordinary windows: the desktop, menus and panels seldom change, and small windows cost little as they are
     if (window->level != kWSNormalLevel || vc4Fd() < 0 || size < (256u << 10) || wsVc4.used + size > WS_BO_BUDGET)
         return 0;
-    if (ioctl(wsVc4.fd, WS_VC4_CREATE, &create) != 0)
+    int refused = ioctl(wsVc4.fd, WS_VC4_CREATE, &create) != 0;
+    if (getenv("PD_WS_TRACE") != NULL)
+        fprintf(stderr, "WindowServer: %dx%d GPU frame %s, %zu KB held\n", w, h, refused ? "refused" : "made",
+                wsVc4.used >> 10);
+    if (refused)
         return 0;
     map.handle = prime.handle = create.handle;
     if (ioctl(wsVc4.fd, WS_VC4_MMAP, &map) != 0 || ioctl(wsVc4.fd, WS_PRIME_TO_FD, &prime) != 0) {
