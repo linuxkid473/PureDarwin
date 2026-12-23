@@ -222,7 +222,10 @@ PDBcm2835VCHIQ::start(IOService *provider)
 	// VideoCore reads and writes both by bus address
 	const IOOptionBits opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache;
 	fMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, kMemSize, 0x3FFFF000ULL);
-	fBulk = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, PDVCHIQ_MAX_BULK, 0x3FFFF000ULL);
+	// bulk data is cached, unlike the slots: whole pictures are copied out of it, and reading uncached memory ran at
+	// 56 MB/s. bulk() cleans and invalidates around each transfer, the VideoCore does not see the ARM's caches
+	fBulk = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, PDVCHIQ_MAX_BULK, 0x3FFFF000ULL);
 	fQueue = (queued *)IOMalloc(sizeof(queued) * QUEUE_LEN);
 	if (fLock == NULL || fRegMap == NULL || fMem == NULL || fBulk == NULL || fQueue == NULL) {
 		VLOG("no memory or registers\n");
@@ -581,6 +584,8 @@ PDBcm2835VCHIQ::bulk(bool toVideoCore, const pdvchiq_io *io)
 	list[2] = (fBulkPhys | 0xC0000000u) + ((len + PAGE_SIZE - 1) / PAGE_SIZE - 1);
 	uint32_t msg[2] = { bus(kPagelistOff), len };
 
+	// writes back what is to be sent, and leaves no line that could later be evicted over what arrives
+	fBulk->performOperation(kIOMemoryIncoherentIOFlush, 0, len);
 	fBulkDone = false;
 	dsb_sy();
 	error = queueMessage(MSGID(toVideoCore ? MSG_BULK_TX : MSG_BULK_RX, fLocalPort, fRemotePort), msg, sizeof(msg));
@@ -595,6 +600,8 @@ PDBcm2835VCHIQ::bulk(bool toVideoCore, const pdvchiq_io *io)
 	if (fBulkActual < 0)
 		return EIO;
 	if (!toVideoCore) {
+		// drops what the cpu may have fetched ahead while the VideoCore was writing
+		fBulk->performOperation(kIOMemoryIncoherentIOFlush, 0, len);
 		dsb_sy();
 		if (tail != 0)
 			memcpy(fBulkVirt + len - tail, fVirt + kFragmentOff + fCacheLine, tail);
