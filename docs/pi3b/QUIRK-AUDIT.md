@@ -32,3 +32,12 @@ UNVERIFIED = needs real hardware. No row below is "done" in the handoff sense (s
 | 25 | The V3D is powered through mailbox tag 0x38030, domain 11; `ENABLE_QPU` (0x30012) is refused and `IDENT0` reads 0xdeadbeef until powered | Photos of the board's screen | VERIFIED on Pi 3B |
 | 26 | The V3D is not coherent with the CPU's caches, and write-combined kernel mappings do not make it so | Clean and invalidate around each job | VERIFIED on Pi 3B |
 | 27 | The firmware has a hardware cursor (tags 0x8010, 0x8011), 64x64 ARGB | `PDDRMvc4` cursor ioctl | VERIFIED on Pi 3B |
+
+## Added on `pd-arm-pi3b-gpu-video` (2026-12-23)
+
+| Quirk | Source | Status |
+|---|---|---|
+| Video decode is reached through VCHIQ (shared memory, doorbells, mailbox channel 3) and the firmware's `mmal` service | FreeBSD vchiq and Raspberry Pi `userland` (BSD) | decodes on the board; output not compared |
+| `gpu_mem` must be raised for the decoder (128 used) | Raspberry Pi documentation | set on the card; smaller values not tried |
+| Mailbox tag `0x0004800e` waits for the vertical blank | general knowledge of the firmware interface, not in the public wiki list | not confirmed on the board |
+

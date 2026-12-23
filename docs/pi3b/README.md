@@ -12,6 +12,9 @@ Darwin 25.5.0 (`xnu-12377.121.6`, `RELEASE_ARM64_BCM2837`) boots on a **real Ras
 On `pd-arm-pi3b-vc4` the board boots to a text console, has wired Ethernet, and `desktop` starts an Argon desktop
 composited on the VideoCore IV; see [VideoCore IV, Ethernet and the console](#videocore-iv-ethernet-and-the-console).
 
+On `pd-arm-pi3b-gpu-video` it also plays H.264 video decoded by the VideoCore; see
+[Video and desktop speed](#video-and-desktop-speed-branch-pd-arm-pi3b-gpu-video).
+
 ## Real hardware
 
 One Pi 3B, HDMI display, Logitech keyboard, a USB mouse, 64 GB card. Results are from the screen; no serial log was taken.
@@ -98,7 +101,111 @@ being sent again on every frame, with single uploads of up to 34 ms.
 * `crashreporterd` dies at start on this board (`EXC_GUARD` on a Mach port, cause not found) and launchd restarted it
   for ever. The Pi image now disables it.
 * Ethernet: throughput, unplugging the cable, long runs.
-* 1080p for the console with a 720p desktop, and booting a second system from the free space: not done.
+* 1080p for the console with a 720p desktop: not done. (A second system was added later: [`DUALBOOT.md`](DUALBOOT.md).)
+
+## Video and desktop speed (branch `pd-arm-pi3b-gpu-video`)
+
+Board results are from one Pi 3B on 2026-12-23: numbers were taken over SSH, the rest is what was seen on the screen.
+QEMU has no V3D, no VCHIQ and no video decoder, so none of the hardware paths can be shown there.
+
+### Playing a video
+
+```bash
+playvideo /Users/Shared/video.mp4
+```
+
+`playvideo` runs `ffplay` with the VideoCore H.264 decoder and draws with the vc4 Mesa (`--cpu` draws with llvmpipe,
+`--software` decodes on the CPU, `q` quits). The port has no audio driver, so it plays silently. The firmware needs memory
+for decoding: `gpu_mem=128` in the boot partition's `config.txt`.
+
+The test file was H.264 Main, 480x320, 25 fps. Drawing is what decides whether it plays smoothly:
+
+| 15 s of playback, about 375 frames | Frames dropped |
+|---|---|
+| drawn by llvmpipe (`--cpu`) | about 171 |
+| the same, `SDL_RENDER_VSYNC=0` | about 175 |
+| drawn by the VideoCore IV (the default) | 19 |
+
+The first try was 720x480 drawn on the CPU and dropped most frames. 720x480 drawn by the V3D has not been timed.
+
+Decoding alone, 200 frames of the 480x320 file with `ffmpeg -benchmark`:
+
+| | wall time | CPU time |
+|---|---|---|
+| `h264_pdvc` (VideoCore) | 0.97 s (206 fps) | 1.1 s |
+| `h264` (four A53 cores) | 0.78 s (256 fps) | 2.3 s |
+| `h264_pdvc` and conversion to BGRA | 1.42 s (141 fps) | 1.6 s |
+
+So at this size the hardware decoder halves the CPU time but is not faster. **Its output has not been compared with the
+software decoder's on the board.** H.264 output is exact, so these two should print the same checksum:
+
+```bash
+ffmpeg -c:v h264_pdvc -i video.mp4 -frames:v 100 -an -f md5 -
+```
+
+```bash
+ffmpeg -c:v h264 -i video.mp4 -frames:v 100 -an -pix_fmt yuv420p -f md5 -
+```
+
+### How hardware H.264 fits together
+
+| Piece | Where |
+|---|---|
+| VCHIQ, one service at a time, `/dev/pdvchiq` | `src/Kernel/Extensions/PDBcm2835VCHIQ` (MIT; protocol after FreeBSD's BSD-licensed vchiq). Idle until opened; boot-arg `pdvchiq=0` removes it. The device node is made by a thread that waits for `IOBSD`: devfs is not ready when the driver starts. |
+| Decoder `h264_pdvc` in FFmpeg | `nix/pkgs/apps/patches/ffmpeg-pdvcdec.c` (MIT; message layouts after the Raspberry Pi `userland` MMAL headers, BSD-3-Clause). No fallback to software: it fails if the firmware does. |
+| Player | `/usr/bin/playvideo`, written by `nix/arm64.nix` |
+
+No GPL Linux driver was read for any of this.
+
+### Compositor, driver and toolkit changes
+
+| Change | Where | Checked |
+|---|---|---|
+| Window corner and shadow masks keep a texture each; title text a texture per glyph | `neuwld/gl.c` | not timed |
+| No cache maintenance for buffers the CPU never mapped | `PDDRMvc4` | not timed |
+| No blur behind translucent windows on vc4; boot-arg `argon_blur=1` restores it | `neuswc`, `nix/arm64.nix` | not timed |
+| Jobs that draw into the screen wait for the vertical blank (mailbox tag `0x0004800e`), against tearing. Turned off by itself if the firmware refuses or takes over 100 ms | `PDDRMvc4` | **unknown** whether the wait works on the board |
+| Desktop selection rectangle repaints only the strips that changed, not the wallpaper | `Userspace/Finder/FinderView.m` | QEMU: draws and clears correctly; speed not timed |
+| Queued pointer motion is coalesced, as on macOS, so menus do not work through a backlog | `AppKit/NSDisplay.m` | QEMU: menu works; speed not timed |
+
+With `argon_stats=1`, `/var/log/neuswc.log` gets an `ARGON-GL presents ... uploads` line every 5 s, and the driver's
+per-job lines give flushed KB and time spent waiting for the vertical blank (`sudo dmesg | grep vc4`).
+
+### Still open
+
+* Tearing, selection lag and menu lag have not been reported on since the change.
+* Window dragging has not been measured against Linux on the same board, which was the aim.
+* Keyboard, mouse and Raspberry Pi OS have not been re-checked item by item after the update. Ethernet and SSH work.
+
+## Updating a card without reflashing
+
+Only what changed needs writing, and the account and files on the card stay.
+
+1. Mount the old and new images read-only on Linux and run
+   `scripts/card-update/card-delta.py <old root> <new root> <out dir> [<file> <path on the card>...]`. It copies the
+   changed files and a `todo.json`, and leaves `/Users`, `/var` and the account files alone. Nothing is deleted.
+2. With the card in a Mac, on the right partition (check size, protocol and partition offset first):
+   `e2fsck -p`, then `scripts/card-update/apply-delta.py <ext4 partition> <delta dir> <backup dir>`, which saves what it
+   replaces, writes with `debugfs` and reads every file back. Finish with `e2fsck -fn`. Needs `e2fsprogs` and `sudo`.
+3. The kernel is separate: replace `EFI/BOOT/kernel` inside `initrd.cpio` on PureDarwin's boot partition, keeping the
+   card's `boot-args.txt`.
+
+To compare with what a card has now, keep the delta you last applied; the next one only needs the entries that differ.
+
+A single file can also be replaced over SSH: PureDarwin runs `sshd`, so `scp` it to `/tmp` and `sudo cp` it into place.
+The image has no `base64`. PureDarwin's SSH host key differs from Raspberry Pi OS's on the same address: keep it in its
+own file (`-o UserKnownHostsFile=...`).
+
+## Dual boot with Raspberry Pi OS
+
+The partitions, the boot menu and the scripts are in [`DUALBOOT.md`](DUALBOOT.md).
+
+## Testing the desktop in QEMU
+
+* Boot-arg `argon_gfx=cpu` to see anything: the fake V3D finishes jobs without drawing them.
+* A loaded emulator can panic with `Ticket spinlock ... timeout`. Boot-arg `slto_us=10000000` got past it.
+* The window that failed to appear on the board (the player, drawn by a Mesa without vc4) appears in QEMU: a client's GPU
+  path cannot be tested there.
 
 ## What was done
 
