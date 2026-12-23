@@ -95,6 +95,19 @@ fail:
 	return error;
 }
 
+// The first time a buffer is mapped, what the CPU may have fetched of it through the kernel's mapping is dropped, and
+// from then on jobs maintain the caches for it. Under job_lock so that no job is between its two flushes.
+static void
+pd_vc4_bo_cpu_uses(struct pd_vc4_dev *v, struct drm_vc4_bo *bo)
+{
+	mutex_lock(&v->job_lock);
+	if (!bo->cpu_mapped) {
+		pd_vc4_dcache_flush(bo->base.vaddr, bo->base.base.size);
+		bo->cpu_mapped = true;
+	}
+	mutex_unlock(&v->job_lock);
+}
+
 static int
 mmap_bo(struct drm_device *drm, void *data, struct drm_file *file)
 {
@@ -108,6 +121,8 @@ mmap_bo(struct drm_device *drm, void *data, struct drm_file *file)
 	if (obj == NULL)
 		return -ENOENT;
 	error = pd_vc4_bo_map_offset(to_vc4_bo(obj));
+	if (error == 0)
+		pd_vc4_bo_cpu_uses(to_pd_vc4(drm), to_vc4_bo(obj));
 	if (error == 0)
 		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
 	drm_gem_object_put(obj);
@@ -275,14 +290,26 @@ job_flush_bos(struct pd_vc4_dev *v, struct vc4_exec_info *exec, bool after)
 	for (u32 i = 0; i < exec->bo_count; i++) {
 		struct drm_gem_cma_object *obj = exec->bo[i];
 
-		if (to_vc4_bo(&obj->base)->validated_shader != NULL || to_vc4_bo(&obj->base)->screen)
+		// a buffer the CPU never mapped has nothing in the caches: render targets, most of the time
+		if (to_vc4_bo(&obj->base)->validated_shader != NULL || to_vc4_bo(&obj->base)->screen ||
+		    !to_vc4_bo(&obj->base)->cpu_mapped)
 			continue;
+		v->flushed_bytes += obj->base.size * (job_writes(exec, i) || !after ? 1 : 0);
 		if (job_writes(exec, i))
 			pd_vc4_dcache_flush(obj->vaddr, obj->base.size);
 		else if (!after)
 			pd_vc4_dcache_clean(obj->vaddr, obj->base.size);
 	}
 	v->us_flush += ktime_us_delta(ktime_get(), start);
+}
+
+static bool
+job_draws_screen(struct vc4_exec_info *exec)
+{
+	for (u32 i = 0; i < exec->bo_count; i++)
+		if (to_vc4_bo(&exec->bo[i]->base)->screen && job_writes(exec, i))
+			return true;
+	return false;
 }
 
 static int
@@ -312,6 +339,8 @@ submit_cl(struct drm_device *drm, void *data, struct drm_file *file)
 			error = -EFAULT;
 		if (error == 0) {
 			job_flush_bos(v, &exec, false);
+			if (job_draws_screen(&exec))
+				pd_vc4_wait_vsync(v);
 			error = pd_vc4_hw_run(v, &exec);
 			job_flush_bos(v, &exec, true);
 		}

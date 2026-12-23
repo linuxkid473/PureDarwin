@@ -64,6 +64,7 @@
 #define TAG_SET_DOMAIN_STATE	0x00038030
 #define TAG_SET_CURSOR_INFO	0x00008010
 #define TAG_SET_CURSOR_STATE	0x00008011
+#define TAG_SET_VSYNC		0x0004800e	// the firmware answers at the next vertical blank
 #define CLOCK_V3D		5
 #define DOMAIN_V3D		11	// as this tag numbers the domains, from 1
 
@@ -118,7 +119,10 @@ mbox_tag(struct pd_vc4_dev *v, void __iomem *mbox, volatile u32 *m, u32 bus, u32
 	for (i = 0; m[1] == 0; i++) {
 		if (i >= 30000)		// powering blocks up takes the firmware hundreds of ms
 			return -ETIMEDOUT;
-		udelay(100);
+		if (tag == TAG_SET_VSYNC)	// up to a whole frame: not spent spinning
+			usleep_range(200, 400);
+		else
+			udelay(100);
 	}
 	for (i = 0; i < 100; i++) {
 		if ((readl(mbox + MBOX_STATUS) & MBOX_EMPTY) == 0 && readl(mbox + MBOX_PEEK) == msg) {
@@ -256,6 +260,31 @@ pd_vc4_cursor_state(struct pd_vc4_dev *v, u32 visible, u32 x, u32 y)
 	u32 val[4] = { visible, x, y, 1 };	// 1: x and y are in framebuffer pixels
 
 	return cursor_tag(v, TAG_SET_CURSOR_STATE, val, 4);
+}
+
+// Draws into the screen are started at the vertical blank, so that what is scanned out is not half old and half
+// new. A firmware that does not answer the tag, or takes longer than any display's frame, is not asked again.
+void
+pd_vc4_wait_vsync(struct pd_vc4_dev *v)
+{
+	u32 val[1] = { 0 };
+	ktime_t start;
+	s64 us;
+	int error;
+
+	if (v->vsync_off)
+		return;
+	mutex_lock(&v->mbox_lock);
+	start = ktime_get();
+	error = mbox_tag(v, v->mbox, v->mbox_buf, v->mbox_bus, TAG_SET_VSYNC, val, 1);
+	us = ktime_us_delta(ktime_get(), start);
+	mutex_unlock(&v->mbox_lock);
+	v->us_vsync += us;
+	if (error != 0 || us > 100000) {
+		v->vsync_off = true;
+		dev_info(&v->pdev->dev, "vc4: no vertical blank wait (error %d after %lld us), drawing unsynchronised\n",
+		    error, (long long)us);
+	}
 }
 
 // a hung binner or renderer survives the thread reset bits, so the block is switched off and on again
@@ -447,10 +476,11 @@ pd_vc4_hw_run(struct pd_vc4_dev *v, const struct vc4_exec_info *exec)
 	if ((v->done_jobs + v->lost_jobs) % 100 == 0) {
 		u64 wall = ktime_us_delta(ktime_get(), v->report_at);
 
-		dev_info(&v->pdev->dev, "vc4: per job, us: flush %llu, bin %llu, render %llu, all else %llu\n",
-		    v->us_flush / 100, v->us_bin / 100, v->us_render / 100,
-		    (wall - v->us_flush - v->us_bin - v->us_render) / 100);
-		v->us_flush = v->us_bin = v->us_render = 0;
+		dev_info(&v->pdev->dev, "vc4: per job, us: flush %llu, bin %llu, render %llu, all else %llu; %llu KB "
+		    "flushed\n", v->us_flush / 100, v->us_bin / 100, v->us_render / 100,
+		    (wall - v->us_flush - v->us_bin - v->us_render - v->us_vsync) / 100, v->flushed_bytes / 100 / 1024);
+		dev_info(&v->pdev->dev, "vc4: %llu us a job spent waiting for the vertical blank\n", v->us_vsync / 100);
+		v->us_flush = v->us_bin = v->us_render = v->us_vsync = v->flushed_bytes = 0;
 		v->report_at = ktime_get();
 	}
 	return error;

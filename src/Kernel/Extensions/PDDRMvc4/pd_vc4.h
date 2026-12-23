@@ -33,6 +33,9 @@ struct pd_vc4_dev {
 	unsigned int done_jobs;
 	unsigned int lost_jobs, retries, kicks;
 	u64 us_flush, us_bin, us_render;	// summed over the last hundred jobs
+	u64 flushed_bytes;			// buffer memory maintained for those jobs
+	u64 us_vsync;
+	bool vsync_off;				// the firmware would not wait, or turned off
 	ktime_t report_at;
 	struct drm_file *screen_owner;	// who holds the screen, under bo_lock
 	u32 cs_seen;		// thread status bits of the running job
@@ -89,6 +92,7 @@ pd_vc4_dcache_clean(const void *va, size_t size)
 // pd_vc4_bo.c
 int pd_vc4_pool_init(struct pd_vc4_dev *v);
 struct drm_vc4_bo *pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero);
+void pd_vc4_wait_vsync(struct pd_vc4_dev *v);
 struct drm_vc4_bo *pd_vc4_bo_screen(struct pd_vc4_dev *v, u64 phys, size_t size);
 int pd_vc4_console_info(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *pitch);
 int pd_vc4_bo_map_offset(struct drm_vc4_bo *bo);

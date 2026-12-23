@@ -54,6 +54,21 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ pkg-config nasm gnumake perl ];
 
+  # h264_pdvc: H.264 on the Raspberry Pi's VideoCore IV through /dev/pdvchiq. Built on arm64 only
+  postPatch = lib.optionalString (ffArch == "aarch64") ''
+    cp ${./patches/ffmpeg-pdvcdec.c} libavcodec/pdvcdec.c
+    cp ${../../../src/Kernel/Extensions/PDBcm2835VCHIQ/pd_vchiq.h} libavcodec/pd_vchiq.h
+    substituteInPlace libavcodec/allcodecs.c --replace-fail \
+      'extern const FFCodec ff_h264_mmal_decoder;' 'extern const FFCodec ff_h264_mmal_decoder;
+    extern const FFCodec ff_h264_pdvc_decoder;'
+    substituteInPlace libavcodec/Makefile --replace-fail \
+      'OBJS-$(CONFIG_H264_MMAL_DECODER)' 'OBJS-$(CONFIG_H264_PDVC_DECODER)       += pdvcdec.o
+    OBJS-$(CONFIG_H264_MMAL_DECODER)'
+    substituteInPlace configure --replace-fail \
+      'h264_mmal_decoder_deps="mmal"' 'h264_mmal_decoder_deps="mmal"
+    h264_pdvc_decoder_select="h264_mp4toannexb_bsf"'
+  '';
+
   configurePhase = ''
     runHook preConfigure
 

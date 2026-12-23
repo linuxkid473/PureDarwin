@@ -19,6 +19,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE. */
 
+#import "NSEvent.subproj/NSEvent_mouse.h"
 #import <AppKit/NSDisplay.h>
 #import <AppKit/NSPanel.h>
 #import <AppKit/NSOpenPanel.h>
@@ -358,8 +359,19 @@ static NSUInteger lastModifierFlags;
    pthread_mutex_lock(&_eventQueueLock);
    if(atStart)
     [_eventQueue insertObject:event atIndex:0];
-   else
+   else {
+    // pointer motion not yet taken is replaced by the newer position, as macOS coalesces it: a tracking
+    // loop slower than the mouse then stays under the pointer instead of working through a backlog
+    NSEvent *last=[_eventQueue lastObject];
+
+    if((NSEventMaskFromType([event type])&(NSMouseMovedMask|NSLeftMouseDraggedMask|NSRightMouseDraggedMask|NSOtherMouseDraggedMask)) &&
+       [last type]==[event type] && [last window]==[event window] && [last modifierFlags]==[event modifierFlags] &&
+       [last isKindOfClass:[NSEvent_mouse class]] && [event isKindOfClass:[NSEvent_mouse class]]){
+     [(NSEvent_mouse *)event _addDeltaX:[last deltaX] deltaY:[last deltaY]];
+     [_eventQueue removeLastObject];
+    }
     [_eventQueue addObject:event];
+   }
    pthread_mutex_unlock(&_eventQueueLock);
 }
 

@@ -657,10 +657,16 @@ static void drawAliasBadge(NSRect icon, BOOL flipped)
 // PD's menu bar only takes enabled states at publish time, so revalidate and publish again
 - (void)setNeedsDisplay:(BOOL)flag
 {
+    [super setNeedsDisplay:flag];
+    if (flag)
+        [self publishMenuState];
+}
+
+- (void)publishMenuState
+{
     static BOOL pending;
 
-    [super setNeedsDisplay:flag];
-    if (!flag || pending)
+    if (pending)
         return;
     pending = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2475,7 +2481,7 @@ static id dockPref(CFStringRef key)
         NSRect pill;
         CGFloat y;
 
-        if (!NSIntersectsRect(cell, dirty))
+        if (!NSIntersectsRect(cell, dirty) || ![self needsToDrawRect:NSInsetRect(cell, -6, -6)])
             continue;
         if (sel && !PDThemeDrawPart(@"desktopIconSelection", nil, NSInsetRect(iconRect, -4, -4), YES, darkNow())) {
             [[NSColor colorWithCalibratedWhite:0 alpha:0.28] setFill];
@@ -2524,11 +2530,50 @@ static id dockPref(CFStringRef key)
 
 // ---- mouse ----
 
+// repainting the whole wallpaper for each pointer motion is what made the selection rectangle lag: only
+// the icons whose selection changed are repainted
+- (void)selectionChangedFrom:(NSIndexSet *)before
+{
+    if ([before isEqualToIndexSet:_selection])
+        return;
+    for (NSUInteger i = 0; i < [_entries count]; i++) {
+        if ([before containsIndex:i] != [_selection containsIndex:i])
+            [self setNeedsDisplayInRect:NSInsetRect([self itemRect:i], -6, -6)];
+    }
+    [self publishMenuState];
+}
+
+// the band's fill and outline change only outside what the old and new rectangles both covered
+- (void)setBand:(NSRect)band
+{
+    NSRect old = _band, all, both;
+
+    _band = band;
+    if (NSIsEmptyRect(old) || NSIsEmptyRect(band)) {
+        NSRect one = NSIsEmptyRect(old) ? band : old;
+
+        if (!NSIsEmptyRect(one))
+            [self setNeedsDisplayInRect:NSInsetRect(one, -2, -2)];
+        return;
+    }
+    all = NSInsetRect(NSUnionRect(old, band), -2, -2);
+    both = NSInsetRect(NSIntersectionRect(old, band), 2, 2);
+    if (NSIsEmptyRect(both)) {
+        [self setNeedsDisplayInRect:all];
+        return;
+    }
+    [self setNeedsDisplayInRect:NSMakeRect(NSMinX(all), NSMinY(all), NSWidth(all), NSMinY(both) - NSMinY(all))];
+    [self setNeedsDisplayInRect:NSMakeRect(NSMinX(all), NSMaxY(both), NSWidth(all), NSMaxY(all) - NSMaxY(both))];
+    [self setNeedsDisplayInRect:NSMakeRect(NSMinX(all), NSMinY(both), NSMinX(both) - NSMinX(all), NSHeight(both))];
+    [self setNeedsDisplayInRect:NSMakeRect(NSMaxX(both), NSMinY(both), NSMaxX(all) - NSMaxX(both), NSHeight(both))];
+}
+
 - (void)mouseDown:(NSEvent *)event
 {
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
     NSInteger i = [self itemAtPoint:p];
     NSUInteger mods = [event modifierFlags];
+    NSIndexSet *before = [[_selection copy] autorelease];
 
     _mayDrag = NO;
     _banding = NO;
@@ -2545,7 +2590,7 @@ static id dockPref(CFStringRef key)
         if (i >= 0)
             [_selection addIndex:i];
     }
-    [self setNeedsDisplay:YES];
+    [self selectionChangedFrom:before];
     if (i >= 0 && [event clickCount] == 2) {
         [self openSelection:nil];
     } else if (i >= 0 && [_selection containsIndex:i]) {
@@ -2561,13 +2606,14 @@ static id dockPref(CFStringRef key)
 - (void)mouseDragged:(NSEvent *)event
 {
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+    NSIndexSet *before;
 
     if (!_banding) {
         [super mouseDragged:event];
         return;
     }
-    [self setNeedsDisplayInRect:NSInsetRect(_band, -2, -2)];
-    _band = NSMakeRect(MIN(p.x, _bandStart.x), MIN(p.y, _bandStart.y), fabs(p.x - _bandStart.x), fabs(p.y - _bandStart.y));
+    before = [[_selection copy] autorelease];
+    [self setBand:NSMakeRect(MIN(p.x, _bandStart.x), MIN(p.y, _bandStart.y), fabs(p.x - _bandStart.x), fabs(p.y - _bandStart.y))];
     [_selection removeAllIndexes];
     for (NSUInteger i = 0; i < [_entries count]; i++) {
         NSRect cell = [self itemRect:i];
@@ -2575,15 +2621,15 @@ static id dockPref(CFStringRef key)
         if (NSIntersectsRect(_band, [self iconRectInCell:cell]))
             [_selection addIndex:i];
     }
-    [self setNeedsDisplay:YES];
+    [self selectionChangedFrom:before];
 }
 
 - (void)mouseUp:(NSEvent *)event
 {
     _mayDrag = NO;
     if (_banding) {
+        [self setBand:NSZeroRect];
         _banding = NO;
-        [self setNeedsDisplay:YES];
     }
 }
 

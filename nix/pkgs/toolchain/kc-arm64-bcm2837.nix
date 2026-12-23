@@ -61,6 +61,7 @@ stdenv.mkDerivation {
       -kext "$KEXTS/IOGraphicsFamily.kext" \
       -kext "$KEXTS/IOGOPFramebuffer.kext" \
       -kext "$KEXTS/PDBcm2835SD.kext" \
+      -kext "$KEXTS/PDBcm2835VCHIQ.kext" \
       -kext "$KEXTS/AppleFileSystemDriver.kext" \
       -kext "$KEXTS/msdosfs.kext" \
       -kext "$KEXTS/PDIOSurface.kext" \

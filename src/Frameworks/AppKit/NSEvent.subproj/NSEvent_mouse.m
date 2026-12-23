@@ -50,6 +50,11 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
    return self;
 }
 
+- (void)_addDeltaX:(CGFloat)x deltaY:(CGFloat)y {
+   _deltaX+=x;
+   _deltaY+=y;
+}
+
 - (CGFloat)deltaX {
         return _deltaX;
 }

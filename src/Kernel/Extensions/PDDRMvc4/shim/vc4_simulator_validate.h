@@ -44,6 +44,7 @@ struct drm_vc4_bo {
 	struct list_head unref_head;	// on a job's list of its own buffers, or on the free cache
 	uint64_t modifier;
 	bool mappable;
+	bool cpu_mapped;		// user space has asked for a mapping: jobs maintain the caches for it
 	bool screen;			// the firmware's framebuffer, not pool memory and with no kernel view
 };
 

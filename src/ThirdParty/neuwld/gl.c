@@ -224,10 +224,12 @@ struct gl_renderer {
 	size_t pack_size;
 	GLint use_texture, opaque, color;
 	GLint u_masked, u_mask_rect, u_target_height;
-	// the a8 mask in texture unit 1 while masked draws run, and which mask generation it holds
-	GLuint mask_texture;
-	unsigned mask_generation;
+	// a8 masks, one texture per mask generation: every window draws a shadow and a corner mask each frame, so a
+	// single texture would be sent again for every one of them
+	struct { GLuint texture; unsigned generation; uint64_t used; } masks[16];
 	bool mask_active;
+	// title text: a texture per glyph picture and colour, so a repaint sends nothing
+	struct { GLuint texture; uint64_t key, used; uint32_t width, height; } glyphs[128];
 	// blur: a gaussian program and two half-size ping-pong textures
 	GLuint blur_program, blur_tex[2], blur_fbo[2];
 	GLint blur_dir;
@@ -287,6 +289,39 @@ static int gl_trace(void)
 		on=v ? (atoi(v)>1 ? atoi(v) : 1) : 0;
 	}
 	return on;
+}
+
+// ARGON_GFX_STATS: what was sent to the GPU, logged every 5 s
+static struct {
+	int on;
+	unsigned long presents, uploads, masks, glyphs;
+	unsigned long long upload_bytes;
+	struct timespec since;
+} gl_stats = { -1 };
+
+static void stats_present(void)
+{
+	struct timespec now;
+
+	if(gl_stats.on<0) {
+		gl_stats.on=getenv("ARGON_GFX_STATS")!=NULL;
+		clock_gettime(CLOCK_MONOTONIC,&gl_stats.since);
+	}
+	if(!gl_stats.on) return;
+	gl_stats.presents++;
+	clock_gettime(CLOCK_MONOTONIC,&now);
+	if(now.tv_sec-gl_stats.since.tv_sec<5) return;
+	fprintf(stderr,"ARGON-GL presents %lu uploads %lu (%llu KB) mask uploads %lu glyph uploads %lu\n",
+	        gl_stats.presents,gl_stats.uploads,gl_stats.upload_bytes/1024,gl_stats.masks,gl_stats.glyphs);
+	gl_stats.presents=gl_stats.uploads=gl_stats.masks=gl_stats.glyphs=0;
+	gl_stats.upload_bytes=0;
+	gl_stats.since=now;
+}
+
+static inline void stats_upload(unsigned long long bytes)
+{
+	gl_stats.uploads++;
+	gl_stats.upload_bytes+=bytes;
 }
 
 static inline struct gl_renderer *gl_renderer(struct wld_renderer *base)
@@ -742,6 +777,7 @@ static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const p
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, src->width, src->height,
 		                GL_BGRA, GL_UNSIGNED_BYTE, src->map);
 		slot->valid=true;
+		stats_upload((unsigned long long)src->width*src->height*4);
 		if (slot->tracked) pixman_region32_clear(&slot->dirty);
 	} else {
 		for (int i=0; i<count; i++) {
@@ -751,6 +787,7 @@ static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const p
 			if (x2<=x1 || y2<=y1) continue;
 			glTexSubImage2D(GL_TEXTURE_2D, 0, x1, y1, x2-x1, y2-y1, GL_BGRA, GL_UNSIGNED_BYTE,
 			                (const uint8_t *)src->map + (size_t)y1*src->pitch + (size_t)x1*4);
+			stats_upload((unsigned long long)(x2-x1)*(y2-y1)*4);
 		}
 	}
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -907,9 +944,22 @@ static bool blur_scratch(struct gl_renderer *r, int w, int h)
 	return true;
 }
 
+// ARGON_GFX_BLUR=0: translucent windows are blended without blurring what is behind them
+static bool wld_gl_blur_enabled(void)
+{
+	static int on=-1;
+
+	if(on<0) {
+		const char *v=getenv("ARGON_GFX_BLUR");
+		on=!v || strcmp(v,"0");
+	}
+	return on;
+}
+
 // downsample the padded area to half size, gaussian across then down, upsample back inside the region
 static void blur_region(struct wld_renderer *base, pixman_region32_t *region, uint32_t radius)
 {
+	if(!wld_gl_blur_enabled()) return;
 	if(gl_trace()) fprintf(stderr,"ARGON-GL blur radius %u\n",radius);
 	struct gl_renderer *r = gl_renderer(base);
 	int tw, th, x0, y0, x1, y1, w, h, sw, sh, count;
@@ -957,6 +1007,59 @@ static void blur_region(struct wld_renderer *base, pixman_region32_t *region, ui
 	glUseProgram(r->program);
 }
 
+// the texture holding a glyph in a colour, made on first use, the least recently used making way
+static GLuint glyph_texture(struct gl_renderer *r, const FT_Bitmap *bitmap, uint32_t color)
+{
+	uint64_t key=1469598103934665603ull, oldest=UINT64_MAX;
+	unsigned slot=0;
+	int step=bitmap->pixel_mode==FT_PIXEL_MODE_MONO ? (bitmap->width+7)/8 : bitmap->width;
+	uint32_t *argb;
+
+	// keyed by the picture itself: a font closed and another opened can not leave a stale glyph behind
+	for(unsigned yy=0;yy<bitmap->rows;yy++)
+		for(int xx=0;xx<step;xx++)
+			key=(key^bitmap->buffer[(int)yy*bitmap->pitch+xx])*1099511628211ull;
+	key=(key^color)*1099511628211ull;
+	key=(key^bitmap->pixel_mode)*1099511628211ull;
+	for(unsigned i=0;i<ARRAY_LENGTH(r->glyphs);i++) {
+		if(r->glyphs[i].texture && r->glyphs[i].key==key && r->glyphs[i].width==bitmap->width &&
+		   r->glyphs[i].height==bitmap->rows) {
+			r->glyphs[i].used=++r->upload_serial;
+			return r->glyphs[i].texture;
+		}
+		if(r->glyphs[i].used<oldest) { oldest=r->glyphs[i].used; slot=i; }
+	}
+	argb=malloc((size_t)bitmap->width*bitmap->rows*4);
+	if(!argb) return 0;
+	for(unsigned yy=0;yy<bitmap->rows;yy++) for(unsigned xx=0;xx<bitmap->width;xx++) {
+		uint8_t alpha=bitmap->pixel_mode==FT_PIXEL_MODE_GRAY ?
+			bitmap->buffer[(int)yy*bitmap->pitch+xx] :
+			bitmap->pixel_mode==FT_PIXEL_MODE_MONO ?
+			((bitmap->buffer[(int)yy*bitmap->pitch+xx/8]>>(7-xx%8))&1)*255 : 0;
+		uint32_t a=alpha*(color>>24)/255;
+		argb[yy*bitmap->width+xx]=(a<<24)|
+			((((color>>16)&255)*a/255)<<16)|
+			((((color>>8)&255)*a/255)<<8)|((color&255)*a/255);
+	}
+	if(!r->glyphs[slot].texture) {
+		glGenTextures(1,&r->glyphs[slot].texture);
+		glBindTexture(GL_TEXTURE_2D,r->glyphs[slot].texture);
+		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+	} else
+		glBindTexture(GL_TEXTURE_2D,r->glyphs[slot].texture);
+	glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,bitmap->width,bitmap->rows,
+	             0,GL_BGRA,GL_UNSIGNED_BYTE,argb);
+	free(argb);
+	gl_stats.glyphs++;
+	r->glyphs[slot].key=key;
+	r->glyphs[slot].width=bitmap->width; r->glyphs[slot].height=bitmap->rows;
+	r->glyphs[slot].used=++r->upload_serial;
+	return r->glyphs[slot].texture;
+}
+
 static void draw_text(struct wld_renderer *base,struct font *font,uint32_t color,
                       int32_t x,int32_t y,const char *text,uint32_t length,
                       struct wld_extents *extents)
@@ -974,26 +1077,10 @@ static void draw_text(struct wld_renderer *base,struct font *font,uint32_t color
 		struct glyph *g=font->glyphs[index];
 		FT_Bitmap *bitmap=&g->bitmap;
 		if(bitmap->width && bitmap->rows && bitmap->width<=256 && bitmap->rows<=256) {
-			size_t pixels=(size_t)bitmap->width*bitmap->rows;
-			uint32_t *argb=malloc(pixels*4);
-			if(argb) {
-				for(unsigned yy=0;yy<bitmap->rows;yy++) for(unsigned xx=0;xx<bitmap->width;xx++) {
-					uint8_t alpha=bitmap->pixel_mode==FT_PIXEL_MODE_GRAY ?
-						bitmap->buffer[yy*bitmap->pitch+xx] :
-						bitmap->pixel_mode==FT_PIXEL_MODE_MONO ?
-						((bitmap->buffer[yy*bitmap->pitch+xx/8]>>(7-xx%8))&1)*255 : 0;
-					uint32_t a=alpha*(color>>24)/255;
-					argb[yy*bitmap->width+xx]=(a<<24)|
-						((((color>>16)&255)*a/255)<<16)|
-						((((color>>8)&255)*a/255)<<8)|((color&255)*a/255);
-				}
-				glBindTexture(GL_TEXTURE_2D,r->upload);
-				glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,bitmap->width,bitmap->rows,
-				             0,GL_BGRA,GL_UNSIGNED_BYTE,argb);
+			GLuint texture=glyph_texture(r,bitmap,color);
+			if(texture)
 				draw(r,x+advance+g->x,y+g->y,bitmap->width,bitmap->rows,
-				     0,0,1,1,r->upload,0xffffffffu,false,true);
-				free(argb);
-			}
+				     0,0,1,1,texture,0xffffffffu,false,true);
 		}
 		advance+=g->advance;
 	}
@@ -1004,19 +1091,26 @@ static void draw_text(struct wld_renderer *base,struct font *font,uint32_t color
 static bool bind_mask(struct gl_renderer *r, pixman_image_t *mask, unsigned generation, int32_t x, int32_t y)
 {
 	int w=pixman_image_get_width(mask), h=pixman_image_get_height(mask);
-	if(!r->mask_texture) {
-		glGenTextures(1,&r->mask_texture);
-		glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D,r->mask_texture);
+	unsigned slot=0, i;
+	uint64_t oldest=UINT64_MAX;
+
+	glActiveTexture(GL_TEXTURE1);
+	for(i=0;i<ARRAY_LENGTH(r->masks);i++) {
+		if(r->masks[i].texture && r->masks[i].generation==generation) { slot=i; break; }
+		if(r->masks[i].used<oldest) { oldest=r->masks[i].used; slot=i; }
+	}
+	bool fresh=i==ARRAY_LENGTH(r->masks);
+	if(!r->masks[slot].texture) {
+		glGenTextures(1,&r->masks[slot].texture);
+		glBindTexture(GL_TEXTURE_2D,r->masks[slot].texture);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-	} else {
-		glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D,r->mask_texture);
-	}
-	if(r->mask_generation!=generation) {
+	} else
+		glBindTexture(GL_TEXTURE_2D,r->masks[slot].texture);
+	r->masks[slot].used=++r->upload_serial;
+	if(fresh) {
 		glPixelStorei(GL_UNPACK_ROW_LENGTH,pixman_image_get_stride(mask));
 		// gl 2.1 has no red-only textures, luminance samples as (l,l,l,1) so the shader's .r still reads it
 		if(glsl_120)
@@ -1024,7 +1118,8 @@ static bool bind_mask(struct gl_renderer *r, pixman_image_t *mask, unsigned gene
 		else
 			glTexImage2D(GL_TEXTURE_2D,0,GL_R8,w,h,0,GL_RED,GL_UNSIGNED_BYTE,pixman_image_get_data(mask));
 		glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
-		r->mask_generation=generation;
+		r->masks[slot].generation=generation;
+		gl_stats.masks++;
 	}
 	glActiveTexture(GL_TEXTURE0);
 	glUseProgram(r->program);
@@ -1084,7 +1179,10 @@ static void destroy(struct wld_renderer *base)
 			wld_buffer_unreference(t->buffer);
 		}
 		glDeleteTextures(1,&r->upload);
-		if(r->mask_texture) glDeleteTextures(1,&r->mask_texture);
+		for (unsigned i=0;i<ARRAY_LENGTH(r->masks);i++)
+			if(r->masks[i].texture) glDeleteTextures(1,&r->masks[i].texture);
+		for (unsigned i=0;i<ARRAY_LENGTH(r->glyphs);i++)
+			if(r->glyphs[i].texture) glDeleteTextures(1,&r->glyphs[i].texture);
 		for (unsigned i=0;i<ARRAY_LENGTH(r->uploads);i++) {
 			if(r->uploads[i].texture) glDeleteTextures(1,&r->uploads[i].texture);
 			untrack(&r->uploads[i]);
@@ -1163,6 +1261,7 @@ static enum wld_gl_present_result present_to_scanout(struct wld_renderer *base, 
 		fprintf(stderr,"neuwld: present failed, buffer %p failed %d egl 0x%x\n",(void *)buffer,r->failed,eglGetError());
 		return WLD_GL_PRESENT_FAILED;
 	}
+	stats_present();
 	// ARGON_GFX_FAIL_AFTER=N: lose the context after N presents, to test the fallback
 	if(++r->presents > r->fail_after && r->fail_after) r->failed=true;
 	// a GPU reset: nothing this context holds is valid any more, neuswc composites on the CPU from here

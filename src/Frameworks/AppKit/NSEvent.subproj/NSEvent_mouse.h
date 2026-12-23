@@ -30,4 +30,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 - (NSInteger)trackingNumber;
 - (void *)userData;
 
+// the motion of an event this one replaces in the queue
+- (void)_addDeltaX:(CGFloat)x deltaY:(CGFloat)y;
 @end

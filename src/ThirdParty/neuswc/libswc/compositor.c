@@ -2043,12 +2043,19 @@ calculate_damage(void)
 		pixman_region32_fini(&view_region);
 	}
 
-	// damage touching a blurred area repaints all of it, the blur reads the whole area below
+	// damage touching a blurred area repaints all of it, the blur reads the whole area below. With
+	// ARGON_GFX_BLUR=0 nothing is blurred, so nothing more is repainted
+	static int blur_on = -1;
+
+	if (blur_on < 0) {
+		const char *v = getenv("ARGON_GFX_BLUR");
+		blur_on = !v || strcmp(v, "0");
+	}
 	wl_list_for_each(view, &compositor.views, link)
 	{
 		pixman_region32_t blur, touched;
 
-		if (!view->visible || !pixman_region32_not_empty(&view->surface->state.blur))
+		if (!blur_on || !view->visible || !pixman_region32_not_empty(&view->surface->state.blur))
 			continue;
 		geom = &view->base.geometry;
 		pixman_region32_init(&blur);

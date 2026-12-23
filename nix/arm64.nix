@@ -822,6 +822,8 @@ EOF
     [ $missing = 0 ]
     du -sh $out
   '';
+  # the pi 3b's video player: ffplay from the LGPL FFmpeg, its SDL2 and what libavutil loads
+  pi3MediaArm64Packages = with pdArm64; [ ffmpeg sdl2 libva ];
   # the raspberry pi 3b's gl on PDDRMvc4: the vc4 mesa beside the image's own, for the compositor to load
   # first. neuswc.env picks it at boot; argon_gfx=cpu in the boot-args composites on the cpu instead
   pdgltriVc4Arm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVc4Arm64Build; };
@@ -837,12 +839,30 @@ EOF
     # into the screen itself unless the boot-args say argon_direct=0
     direct=$(echo "$args" | grep -qx argon_direct=0 || echo ARGON_GFX_DIRECT=1)
     if [ -e /dev/dri/renderD128 ] && [ "$gfx" != cpu ]; then
-    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $stats"
+    	# no blur behind translucent windows unless the boot-args say argon_blur=1: it costs vc4 several jobs a frame
+    	blur=$(echo "$args" | grep -qx argon_blur=1 || echo ARGON_GFX_BLUR=0)
+    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $blur $stats"
     else
     	NEUSWC_ENV="ARGON_GFX=cpu"
     fi
     NEUSWC_LOG=/var/log/neuswc.log
     EOF
+    # playvideo [--software] <H.264 file>: ffplay (LGPL) in a window, decoding on the VideoCore IV. There is no
+    # fallback: --software asks for the CPU decoder. No audio: the pi has no sound driver
+    cat > $out/usr/bin/playvideo <<'EOF'
+    #!/bin/sh
+    dec="-vcodec h264_pdvc"
+    gpu=1
+    while :; do case $1 in --software) dec=; shift;; --cpu) gpu=; shift;; --gpu) shift;; *) break;; esac; done
+    [ -n "$1" ] || { echo "usage: playvideo [--software] [--cpu] <file> [ffplay options]"; exit 2; }
+    f=$1
+    shift
+    # the vc4 Mesa draws the picture: on the pi 3 it drops about 5% of 480x320 frames, drawing on the cpu
+    # (--cpu) close to half
+    if [ -n "$gpu" ]; then export DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa; else export LIBGL_ALWAYS_SOFTWARE=1; fi
+    SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats $dec "$@" "$f"
+    EOF
+    chmod +x $out/usr/bin/playvideo
     cat > $out/usr/bin/gpuinfo <<'EOF'
     #!/bin/sh
     echo "== render node"
@@ -2293,7 +2313,7 @@ EOF
       "RavynAHCIPort.kext" "ext4.kext" "Ext4FileSystemDriver.kext"
       "ApfsFileSystemDriver.kext"
       "AppleFileSystemDriver.kext" "corecrypto.kext" "pthread.kext" "amfi.kext"
-      "Sandbox.kext" "PDWatchdog.kext" "PDIOSurface.kext" "PDDiskImages2.kext" "PDLifs.kext" "PDSerialHID.kext" "PDDwcOtg.kext" "PDBcm2835SD.kext" "PDKeyStore.kext"
+      "Sandbox.kext" "PDWatchdog.kext" "PDIOSurface.kext" "PDDiskImages2.kext" "PDLifs.kext" "PDSerialHID.kext" "PDDwcOtg.kext" "PDBcm2835SD.kext" "PDBcm2835VCHIQ.kext" "PDKeyStore.kext"
       "PDArmPlatformExpert" "PDArmPCI" "PDEcamPCI"
       # Arch-neutral drivers, matching what x86 builds: filesystems,
       # USB, the rest of VirtIO, and the remaining storage families.
@@ -2330,7 +2350,7 @@ EOF
       "RavynAHCIPort.kext" "ext4.kext" "Ext4FileSystemDriver.kext"
       "ApfsFileSystemDriver.kext"
       "AppleFileSystemDriver.kext" "corecrypto.kext" "pthread.kext" "amfi.kext"
-      "Sandbox.kext" "PDWatchdog.kext" "PDIOSurface.kext" "PDDiskImages2.kext" "PDLifs.kext" "PDSerialHID.kext" "PDDwcOtg.kext" "PDBcm2835SD.kext" "PDKeyStore.kext"
+      "Sandbox.kext" "PDWatchdog.kext" "PDIOSurface.kext" "PDDiskImages2.kext" "PDLifs.kext" "PDSerialHID.kext" "PDDwcOtg.kext" "PDBcm2835SD.kext" "PDBcm2835VCHIQ.kext" "PDKeyStore.kext"
       "PDArmPlatformExpert.kext" "PDArmPCI.kext" "PDEcamPCI.kext"
       "msdosfs.kext" "apfs.kext" "hfs.kext" "HFSEncodings.kext"
       "IOUSBFamily.kext" "AppleUSBEHCI.kext" "AppleUSBOHCI.kext"
@@ -2818,6 +2838,7 @@ in
     mesaPanfrostArm64Build
     mesaVc4Arm64Build
     vc4GlArm64Bundle
+    pi3MediaArm64Packages
     pdgltriPanfrostArm64Build
     pdglspinPanfrostArm64Build
     sun50iGlRootArm64Bundle
