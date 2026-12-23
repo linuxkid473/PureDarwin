@@ -41,6 +41,7 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
+#include <dispatch/dispatch.h>
 #include <xkbcommon/xkbcommon.h>
 
 // a finished frame the compositor reads while AppKit draws the next one into the backing store
@@ -89,6 +90,9 @@ struct wsWindow {
     int shmFd;
     struct wsFrame frames[WS_FRAMES];
     struct wsFrame *front;
+    // presents so far, and whether a trim of the frames is waiting
+    unsigned presents;
+    int trimPending;
     // a GPU buffer the window shows instead of the frames above, made once from the window's dma-buf
     struct {
         struct wl_buffer *buffer;
@@ -1475,6 +1479,57 @@ static void frameDestroy(struct wsFrame *frame) {
     memset(frame, 0, sizeof(*frame));
 }
 
+// A frame is a whole copy of the window, 8 MB for a full screen. Once a window has been still for a while only the
+// frame on screen is worth keeping, and for an ordinary window one more, so that the next change need not wait for
+// memory. The desktop and other windows that seldom change keep none besides the one shown.
+#define WS_TRIM_NS (3 * NSEC_PER_SEC)
+
+static void windowTrimLater(struct wsWindow *window);
+
+static void windowTrim(int windowID, unsigned presents) {
+    struct wsWindow *window = windowForID(windowID);
+
+    if (window == NULL)
+        return;
+    window->trimPending = 0;
+    if (window->presents != presents) {
+        windowTrimLater(window);
+        return;
+    }
+    int keep = window->level == kWSNormalLevel ? 1 : 0;
+
+    for (int i = 0; i < WS_FRAMES; i++) {
+        struct wsFrame *frame = &window->frames[i];
+
+        if (frame == window->front || frame->buffer == NULL)
+            continue;
+        pthread_mutex_lock(&ws.queueLock);
+        int busy = frame->busy;
+        pthread_mutex_unlock(&ws.queueLock);
+        if (busy)
+            continue;
+        if (keep > 0) {
+            keep--;
+            continue;
+        }
+        frameDestroy(frame);
+    }
+    wl_display_flush(ws.display);
+}
+
+// on the main queue, where windows are presented and destroyed
+static void windowTrimLater(struct wsWindow *window) {
+    int windowID = window->windowID;
+    unsigned presents = window->presents;
+
+    if (window->trimPending)
+        return;
+    window->trimPending = 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, WS_TRIM_NS), dispatch_get_main_queue(), ^{
+        windowTrim(windowID, presents);
+    });
+}
+
 // anonymous shared memory: the name is gone before the compositor sees the fd
 static int frameCreate(struct wsWindow *window, struct wsFrame *frame, int w, int h) {
     static unsigned serial;
@@ -1733,6 +1788,8 @@ static int windowPresentDamage(struct wsWindow *window, int dx, int dy, int dw, 
     windowAttachBuffer(window, frame->buffer);
     if (x0 < x1)
         wl_surface_damage_buffer(window->surface, x0, y0, x1 - x0, y1 - y0);
+    window->presents++;
+    windowTrimLater(window);
     gfxStatsAdd(copied, (size_t)(x1 - x0) * (size_t)(y1 - y0), (size_t)w * (size_t)h, &start);
     return 1;
 }

@@ -117,7 +117,7 @@ playvideo /Users/Shared/video.mp4
 This opens `pdvideo` (branch `pd-arm-pi3b-native-video`), an ordinary window with the film in it and the controls under
 it. The VideoCore decodes H.264 and converts each picture to BGRX at the window's size; the pixels land in a V3D buffer,
 and the compositor gets that buffer as a dma-buf, so the picture is part of the window. There is no sound (the port has
-no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=128` in `config.txt`.
+no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=76` in `config.txt` (see "Memory" below).
 
 | Control | On screen | Key |
 |---|---|---|
@@ -497,3 +497,30 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
 * The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and
   passed on behaviour only, no code; the implementer read none of it. Its remaining suggestions are not done:
   asynchronous GPU jobs, write-combined buffers, page flipping.
+
+## Memory (branch `pd-arm-pi3b-perf`)
+
+With the 1080p desktop up (Dock, menu bar, Finder, a Terminal) the board had about 84 MB free. It now has about
+345 to 360 MiB of 946 MiB, as `fastfetch` counts it. The goal was 400; it was dropped short of that.
+
+| Change | What it gave back |
+|---|---|
+| Loader: the initrd the firmware parks at 128 MB stays usable RAM, so the kernel goes at 2 MB instead of 150 MB (`loader/xnu-loader-pi3.patch`) | 148 MB |
+| PDDRMvc4: 32 MB of pool instead of 192, the rest allocated on demand up to the same 192 MB | most of what the desktop does not use |
+| `gpu_mem=76` instead of 128 in `config.txt` | 52 MB |
+| Dock draws no desktop behind Finder's (a lock in `$XDG_RUNTIME_DIR` tells it) | two full screen windows and a picture |
+| WindowServer frees a still window's spare frames after 3 s | up to 16 MB per full screen window |
+| loginwindow drains the decoded wallpaper | 16 MB |
+
+The pool is for the buffers every job makes and drops. User buffers of 1 MB and more are allocated on their own
+first: with them filling the pool, each job had to allocate its lists and dragging a window fell from 18 to 14
+frames a second. As it is, the drag benchmark does about 20 frames a second at 28 ms of compositor CPU a frame,
+and a 704x470 film plays at 24 fps. Not tried: films above 704x470 with `gpu_mem=76`, and many large windows at
+once, where an allocation of contiguous memory could fail (mesa does not survive that).
+
+The loader change is in `kernel8.img` on the card's boot partition, not in the kernel collection. The card keeps
+`kernel8.img.prev` and `config.txt.gpu128`.
+
+About This PureDarwin, Settings and `fastfetch` name the GPU as Broadcom VideoCore IV (found by its driver, it is
+no PCI device), and the machine takes its name from the firmware's device tree instead of "PureDarwin Virtual
+Machine".

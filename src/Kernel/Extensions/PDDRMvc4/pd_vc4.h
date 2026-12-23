@@ -17,6 +17,11 @@
 // contiguous memory has to stay below the peripherals; this is used as a mask, so all ones
 #define PD_VC4_MAXADDR		0x3fffffffull
 
+// all buffer memory together, the pool and the buffers allocated on their own
+#define PD_VC4_MEM_CAP		((size_t)192 << 20)
+// a user buffer this big is allocated on its own rather than out of the pool
+#define PD_VC4_OWN_BYTES	((size_t)1 << 20)
+
 // binner overflow memory, handed out a block at a time
 #define PD_VC4_OVERFLOW_BLOCK	(512 * 1024)
 #define PD_VC4_OVERFLOW_BLOCKS	16
@@ -58,6 +63,7 @@ struct pd_vc4_dev {
 	u32 pool_bus;
 	unsigned long pool_pages;
 	unsigned long *pool_map;
+	size_t extra_bytes;		// buffers outside the pool, under bo_lock
 };
 
 static inline struct pd_vc4_dev *

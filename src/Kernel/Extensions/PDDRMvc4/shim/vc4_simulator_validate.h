@@ -46,6 +46,7 @@ struct drm_vc4_bo {
 	bool mappable;
 	bool cpu_mapped;		// user space has asked for a mapping: jobs maintain the caches for it
 	bool screen;			// the firmware's framebuffer, not pool memory and with no kernel view
+	bool own;			// allocated on its own, the pool being full
 };
 
 static inline struct drm_vc4_bo *

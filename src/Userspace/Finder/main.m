@@ -6,6 +6,10 @@
  * SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
  */
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #import <AppKit/AppKit.h>
 #import "FinderView.h"
 #include <execinfo.h>
@@ -213,6 +217,27 @@ static void addDisabled(NSMenu *menu, NSString *title, NSString *key, NSUInteger
     }
     [_desktop setFrame:screen display:YES];
     [_desktop orderFront:nil];
+    [self claimDesktop:nil];
+}
+
+// Tells the Dock that the screen is covered, so that it drops its own desktop window behind this one (two
+// full screen windows and a second copy of the picture, 50 MB at 1080p). The lock goes when Finder does.
+- (void)claimDesktop:(id)sender
+{
+    static int lock = -1;
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char path[1024];
+
+    if (lock >= 0 || runtime == NULL)
+        return;
+    snprintf(path, sizeof(path), "%s/pd-desktop.lock", runtime);
+    lock = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        // the Dock is looking at it this moment
+        close(lock);
+        lock = -1;
+        [self performSelector:@selector(claimDesktop:) withObject:nil afterDelay:0.5];
+    }
 }
 
 - (void)toggleSetting:(NSButton *)sender

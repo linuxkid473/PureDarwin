@@ -1,5 +1,5 @@
 // pd_vc4_bo.c - buffer objects: contiguous runs (the V3D has no MMU) out of a write-combined region reserved at
-// attach, and the /dev/dri mmap
+// attach, or of their own once that is full, and the /dev/dri mmap
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
 
 #include <linux/fs.h>
@@ -13,11 +13,11 @@
 extern int (*pd_drm_mmap_pages)(struct linux_file *filp, off_t offset, size_t size, int prot,
     uint32_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg);
 
-// Every buffer comes out of one contiguous region taken while the driver attaches: an hour, or a minute, into a
-// session xnu has no run of a screenful of free pages left to give.
-// 128 MB was full with a 1080p desktop: the compositor keeps a screenful of texture for each of up to twelve
-// pictures, and was then refused
-static const unsigned int pool_mb[] = { 192, 160, 128, 96, 64, 48 };
+// A small region taken while the driver attaches, for the buffers every job makes, so that those can be had however
+// fragmented memory has become. What does not fit is allocated on its own and given back when freed, up to
+// PD_VC4_MEM_CAP in all: 128 MB was full with a busy 1080p desktop (the compositor keeps a screenful of texture for
+// each of up to twelve pictures) and mesa does not survive a refusal.
+static const unsigned int pool_mb[] = { 32, 16 };
 
 int
 pd_vc4_pool_init(struct pd_vc4_dev *v)
@@ -65,13 +65,84 @@ pool_take(struct pd_vc4_dev *v, unsigned long npages)
 	return start;
 }
 
+// an allocation of its own for a buffer the pool does not hold, claimed against the cap first since it may take a
+// while and runs unlocked
+static int
+bo_memory_own(struct pd_vc4_dev *v, struct drm_vc4_bo *bo, size_t size)
+{
+	uint64_t phys = 0;
+	void *mem;
+
+	mutex_lock(&v->bo_lock);
+	if (((size_t)v->pool_pages << PAGE_SHIFT) + v->extra_bytes + size > PD_VC4_MEM_CAP) {
+		mutex_unlock(&v->bo_lock);
+		return -ENOMEM;
+	}
+	v->extra_bytes += size;
+	mutex_unlock(&v->bo_lock);
+
+	mem = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
+	if (mem == NULL) {
+		mutex_lock(&v->bo_lock);
+		v->extra_bytes -= size;
+		mutex_unlock(&v->bo_lock);
+		return -ENOMEM;
+	}
+	// the allocator zeroed through a cached view: none of that may be written back later
+	pd_vc4_dcache_flush(mem, size);
+	bo->base.vaddr = mem;
+	bo->base.paddr = (u32)phys | PD_VC4_BUS_UNCACHED;
+	bo->own = true;
+	return 0;
+}
+
+// memory for a buffer of `size` bytes (whole pages): a run of the pool, or an allocation of its own. Big buffers
+// that user space keeps (textures, windows) try for their own first, so that the pool is left for the lists and
+// tile memory every job makes and drops: allocating those each time cost the desktop a quarter of its drag speed
+static int
+bo_memory_get(struct pd_vc4_dev *v, struct drm_vc4_bo *bo, size_t size, bool kept)
+{
+	bool own_first = kept && size >= PD_VC4_OWN_BYTES;
+	unsigned long first;
+
+	if (own_first && bo_memory_own(v, bo, size) == 0)
+		return 0;
+	mutex_lock(&v->bo_lock);
+	first = pool_take(v, size >> PAGE_SHIFT);
+	mutex_unlock(&v->bo_lock);
+	if (first != v->pool_pages) {
+		bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
+		bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
+		return 0;
+	}
+	return own_first ? -ENOMEM : bo_memory_own(v, bo, size);
+}
+
+static void
+bo_memory_put(struct pd_vc4_dev *v, struct drm_vc4_bo *bo, size_t size)
+{
+	unsigned long first;
+
+	if (bo->own) {
+		pdos_free_contig(bo->base.vaddr, size);
+		mutex_lock(&v->bo_lock);
+		v->extra_bytes -= size;
+		mutex_unlock(&v->bo_lock);
+		return;
+	}
+	first = ((char *)bo->base.vaddr - (char *)v->pool) >> PAGE_SHIFT;
+	mutex_lock(&v->bo_lock);
+	for (unsigned long i = first; i < first + (size >> PAGE_SHIFT); i++)
+		__clear_bit(i, v->pool_map);
+	mutex_unlock(&v->bo_lock);
+}
+
 static void
 bo_free(struct drm_gem_object *obj)
 {
 	struct pd_vc4_dev *v = to_pd_vc4(obj->dev);
 	struct drm_vc4_bo *bo = to_vc4_bo(obj);
-	unsigned long first = ((char *)bo->base.vaddr - (char *)v->pool) >> PAGE_SHIFT;
-	unsigned long npages = obj->size >> PAGE_SHIFT;
+	size_t size = obj->size;
 
 	if (bo->validated_shader != NULL) {
 		kfree(bo->validated_shader->texture_samples);
@@ -85,14 +156,10 @@ bo_free(struct drm_gem_object *obj)
 	}
 	// nothing of this buffer may be written back into the next one to use the memory
 	if (bo->mappable)
-		pd_vc4_dcache_flush(bo->base.vaddr, obj->size);
+		pd_vc4_dcache_flush(bo->base.vaddr, size);
 	drm_gem_free_mmap_offset(obj);
 	drm_gem_object_release(obj);
-
-	mutex_lock(&v->bo_lock);
-	for (unsigned long i = first; i < first + npages; i++)
-		__clear_bit(i, v->pool_map);
-	mutex_unlock(&v->bo_lock);
+	bo_memory_put(v, bo, size);
 	kfree(bo);
 }
 
@@ -106,7 +173,6 @@ struct drm_vc4_bo *
 pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 {
 	struct drm_vc4_bo *bo;
-	unsigned long first;
 
 	if (size == 0 || size > 128 * 1024 * 1024)
 		return ERR_PTR(-EINVAL);
@@ -115,17 +181,12 @@ pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (bo == NULL)
 		return ERR_PTR(-ENOMEM);
-	mutex_lock(&v->bo_lock);
-	first = pool_take(v, size >> PAGE_SHIFT);
-	mutex_unlock(&v->bo_lock);
-	if (first == v->pool_pages) {
+	if (bo_memory_get(v, bo, size, mappable) != 0) {
 		kfree(bo);
 		dev_warn_ratelimited(&v->pdev->dev, "vc4: buffer memory is full, no room for %zu bytes\n", size);
 		return ERR_PTR(-ENOMEM);
 	}
 
-	bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
-	bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
 	bo->mappable = mappable;
 	if (zero) {
 		memset(bo->base.vaddr, 0, size);

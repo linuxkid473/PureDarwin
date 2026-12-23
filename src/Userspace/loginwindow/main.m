@@ -168,19 +168,22 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
 
 - (void)loadLook
 {
-    Person *p = [self person];
-    NSString *name = personPref(p, @"org.puredarwin.Dock", @"DesktopPicture") ?: @"Sunset";
-    NSString *path = [name isAbsolutePath] ? name :
-                     [[@"/System/Library/Desktop Pictures" stringByAppendingPathComponent:name] stringByAppendingPathExtension:@"jpg"];
-    NSImage *picture = [[[NSImage alloc] initWithContentsOfFile:path] autorelease];
+    // the desktop picture decodes to 16 MB, and the first look is loaded outside any run loop pool
+    @autoreleasepool {
+        Person *p = [self person];
+        NSString *name = personPref(p, @"org.puredarwin.Dock", @"DesktopPicture") ?: @"Sunset";
+        NSString *path = [name isAbsolutePath] ? name :
+                         [[@"/System/Library/Desktop Pictures" stringByAppendingPathComponent:name] stringByAppendingPathExtension:@"jpg"];
+        NSImage *picture = [[[NSImage alloc] initWithContentsOfFile:path] autorelease];
 
-    [_wall release];
-    _wall = [[self frosted:picture] retain];
-    [_accent release];
-    _accent = [LWAccentColor(personPref(p, @".GlobalPreferences", @"AppleAccentColor")) retain];
-    _dark = personPref(p, @".GlobalPreferences", @"AppleInterfaceStyle") != nil;
-    _clock24 = [personPref(p, @"org.puredarwin.MenuBar", @"Clock24") boolValue];
-    [self setNeedsDisplay:YES];
+        [_wall release];
+        _wall = [[self frosted:picture] retain];
+        [_accent release];
+        _accent = [LWAccentColor(personPref(p, @".GlobalPreferences", @"AppleAccentColor")) retain];
+        _dark = personPref(p, @".GlobalPreferences", @"AppleInterfaceStyle") != nil;
+        _clock24 = [personPref(p, @"org.puredarwin.MenuBar", @"Clock24") boolValue];
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (void)reset

@@ -66,7 +66,7 @@ create_bo(struct drm_device *drm, void *data, struct drm_file *file)
 		size_t left;
 
 		mutex_lock(&v->bo_lock);
-		left = (size_t)(v->pool_pages - bitmap_weight(v->pool_map, v->pool_pages)) << PAGE_SHIFT;
+		left = PD_VC4_MEM_CAP - ((size_t)bitmap_weight(v->pool_map, v->pool_pages) << PAGE_SHIFT) - v->extra_bytes;
 		mutex_unlock(&v->bo_lock);
 		if (left < (size_t)args->size + keep)
 			return -ENOMEM;

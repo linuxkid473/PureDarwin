@@ -6,6 +6,10 @@
  * SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
  */
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #import <AppKit/AppKit.h>
 #import "PDMenuServer.h"
 #import <AppKit/NSInterfaceTheme.h>
@@ -394,6 +398,7 @@ static BOOL magnify = YES;
 
 @interface DockController : NSObject <DockBarDelegate> {
     NSWindow *_desktop;
+    BOOL _watchingDesktop;
     DesktopView *_view;
     NSWindow *_dock;
     DockBarView *_bar;
@@ -1004,18 +1009,65 @@ static NSMenuItem *menuItem(NSMenu *menu, NSString *title, SEL action, id target
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(placeDesktop:)
                                                  name:NSApplicationDidChangeScreenParametersNotification object:nil];
 
-    _desktop = [[NSWindow alloc] initWithContentRect:frame
-                                           styleMask:NSBorderlessWindowMask
-                                             backing:NSBackingStoreBuffered
-                                               defer:NO];
-    [_desktop setLevel:NSDesktopWindowLevel];
-    _view = [[DesktopView alloc] initWithFrame:frame];
-    [_view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-    [_view setPicture:[self chosenPicture] mode:PDDesktopModeNamed([self pref:@"DesktopPictureMode"])
-                color:PDDesktopColorNamed([self pref:@"DesktopColor"])];
-    [_desktop setContentView:_view];
     [self makeDock];
     [self placeDesktop:nil];
+    // Finder's desktop is given a few seconds to come up before the Dock draws one of its own
+    [NSTimer scheduledTimerWithTimeInterval:4 target:self selector:@selector(watchDesktop:) userInfo:nil repeats:NO];
+}
+
+// the picture is drawn here only while no Finder desktop covers the screen: the window behind it costs 50 MB
+- (BOOL)desktopCovered
+{
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char path[1024];
+    BOOL covered = NO;
+    int lock;
+
+    if (runtime == NULL)
+        return NO;
+    snprintf(path, sizeof(path), "%s/pd-desktop.lock", runtime);
+    lock = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0)
+        return NO;
+    if (flock(lock, LOCK_EX | LOCK_NB) != 0)
+        covered = YES;
+    close(lock);
+    return covered;
+}
+
+- (void)watchDesktop:(NSTimer *)timer
+{
+    BOOL covered = [self desktopCovered];
+
+    if (covered && _desktop != nil) {
+        @autoreleasepool {
+            [_desktop orderOut:nil];
+            // releases the window, which owns the view
+            [_desktop close];
+            _desktop = nil;
+            [_view release];
+            _view = nil;
+        }
+    } else if (!covered && _desktop == nil) {
+        NSRect frame = [[NSScreen mainScreen] frame];
+
+        _desktop = [[NSWindow alloc] initWithContentRect:frame
+                                               styleMask:NSBorderlessWindowMask
+                                                 backing:NSBackingStoreBuffered
+                                                   defer:NO];
+        [_desktop setLevel:NSDesktopWindowLevel];
+        _view = [[DesktopView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame))];
+        [_view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+        [_view setPicture:[self chosenPicture] mode:PDDesktopModeNamed([self pref:@"DesktopPictureMode"])
+                    color:PDDesktopColorNamed([self pref:@"DesktopColor"])];
+        [_desktop setContentView:_view];
+        [_desktop orderFront:nil];
+    }
+    // the first call came from a one off timer, from then on it is looked at every two seconds
+    if (!_watchingDesktop) {
+        _watchingDesktop = YES;
+        [NSTimer scheduledTimerWithTimeInterval:2 target:self selector:@selector(watchDesktop:) userInfo:nil repeats:YES];
+    }
 }
 
 @end

@@ -87,10 +87,27 @@ index b0f2750..5f436e6 100644
  #undef XNU_LOADER_PLATFORM_GENERIC
  #define XNU_LOADER_PLATFORM_GENERIC 1
 diff --git a/kernel/arm64.c b/kernel/arm64.c
-index 197ef52..74a6f35 100644
+index 197ef52..467668d 100644
 --- a/kernel/arm64.c
 +++ b/kernel/arm64.c
-@@ -498,6 +498,95 @@ static void arm64_enable_mmu(void) {
+@@ -358,9 +358,16 @@ static void parse_fdt(UINT64 fdt) {
+ #endif
+ 
+   // the boot loader's initrd is read as modules long after the allocator starts handing out RAM
++#if !defined(XNU_LOADER_PLATFORM_PI3)
+   if (fdt_initrd_end > fdt_initrd_start)
+     add_reserved(fdt_initrd_start & ~0xfffULL,
+                  ((fdt_initrd_end + 0xfffULL) & ~0xfffULL) - (fdt_initrd_start & ~0xfffULL));
++#else
++  // The Pi's firmware puts the initrd in the middle of low RAM, and XNU only manages memory above where the
++  // kernel is placed, so reserving it cost everything below it (150 MB of 896). Left as usable RAM,
++  // efi-emulation still marks every module in it as loader data before its first allocation, the kernel is
++  // placed below it and XNU gets the pages back.
++#endif
+ 
+   // a reservation the script released goes only on an exact match
+   for (UINT32 i = 0; i < nreserved;) {
+@@ -498,6 +505,95 @@ static void arm64_enable_mmu(void) {
        : "x9", "memory");
  }
  
@@ -186,7 +203,7 @@ index 197ef52..74a6f35 100644
  void kernel_arm64_main(UINT64 fdt) {
  #if defined(XNU_LOADER_HANG_WDT)
    hang_wdt_arm();
-@@ -517,6 +606,10 @@ void kernel_arm64_main(UINT64 fdt) {
+@@ -517,6 +613,10 @@ void kernel_arm64_main(UINT64 fdt) {
        __asm__ volatile(XNU_LOADER_WAIT);
    }
    parse_fdt(fdt);

@@ -38,7 +38,7 @@ UNVERIFIED = needs real hardware. No row below is "done" in the handoff sense (s
 | Quirk | Source | Status |
 |---|---|---|
 | Video decode is reached through VCHIQ (shared memory, doorbells, mailbox channel 3) and the firmware's `mmal` service | FreeBSD vchiq and Raspberry Pi `userland` (BSD) | decodes on the board; output not compared |
-| `gpu_mem` must be raised for the decoder (128 used) | Raspberry Pi documentation | set on the card; smaller values not tried |
+| `gpu_mem` must be raised for the decoder (76 used) | Raspberry Pi documentation | set on the card; a 704x470 film played at 76, larger films not tried |
 | Mailbox tag `0x0004800e` waits for the vertical blank | general knowledge of the firmware interface, not in the public wiki list | not confirmed on the board |
 | Reading an uncached buffer is slow (about 56 MB/s), which limited the VCHIQ bulk receive. The buffer is cached and cleaned around each transfer | timed on the board (the old buffer); ARM cache maintenance rules | the cached buffer is **not booted** |
 | `ril.isp` takes the decoder's opaque pictures passed on by the host | Raspberry Pi `userland` (BSD), tried | works on the board |
