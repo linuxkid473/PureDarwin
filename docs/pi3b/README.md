@@ -469,13 +469,23 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
 * **GPU window buffers** (WindowServer, on by default, `ARGON_WS_DMABUF=0` to turn off): an ordinary window of 256 KB
   or more is drawn into V3D buffers that the compositor samples in place. Typing in the maximised editor, the
   compositor then uploaded nothing and took 69 to 81 ms of CPU a frame instead of 93 to 124; the editor's own draw time
-  was about the same (45 to 53 ms). Screenshots of such windows were not checked.
+  was about the same (45 to 53 ms).
 * The pool is 192 MB and the desktop alone holds about 90 MB at 1080p. A buffer marked `VC4_PD_CREATE_SPARE` is given
   only while the pool keeps the named number of MB free (the window library asks for 56), else the window stays in
   shared memory. The compositor segfaults in vc4 Mesa when it is refused an allocation, which happened once with 128 MB
   and no reserve. Its texture cache still has no limit of its own.
-* What is left is mostly synchronous GPU jobs: about 11 ms to render and 2 ms of cache maintenance each, several a
-  frame. Window dragging has not been measured or sped up.
+* **Window dragging** (`PD_DRAG_BENCH=1`: Text Editor carries a 900x600 window in a circle, a Terminal behind it):
+  from about 6.5 to about 18 frames a second, compositor CPU a frame from about 94 ms to 29 ms. Typing into the
+  maximised editor went from 69 to 81 ms of compositor CPU a frame to about 35 ms. Three causes, all in neuwld's `gl.c`:
+  * Mesa's vc4 samples a linear import through a tiled shadow that it copies again, whole, before **every draw call**
+    that reads it (each rounded corner was one). An imported window is now drawn once a frame into the compositor's
+    own texture.
+  * A draw without a scissor makes vc4 load and store every tile of the screen. Each draw is now scissored.
+  * One general shader did mask and tint work on every pixel. Plain copies and fills have their own.
+  A composited frame was read back and looked right (orientation, shadows, corners). `swcsnap` draws on the CPU and
+  leaves GPU buffer windows out of its picture.
+* Left: WindowServer declares no opaque region, so the compositor also draws everything under each window. Kernel job
+  submission is still synchronous.
 * A restart can be done without hands: `sudo shutdown -r`, then `sudo /usr/bin/desktop` over SSH (the image logs
   `user` in by itself).
 * The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and

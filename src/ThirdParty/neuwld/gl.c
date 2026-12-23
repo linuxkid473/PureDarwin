@@ -210,8 +210,13 @@ struct gl_renderer {
 	EGLSurface surface;
 	EGLContext context;
 	GLuint program, vao, vbo, upload;
+	// the common draws without the general shader's mask and tint work, which vc4 runs for every pixel
+	GLuint copy_program, opaque_program, fill_program;
+	GLint fill_color;
 	GLuint active_upload;
 	struct gl_upload uploads[12];
+	// this frame's copies of imported client buffers, see frame_copy()
+	struct gl_copy { const void *owner; GLuint texture, fbo; uint32_t width, height; unsigned stamp; } copies[8];
 	uint64_t upload_serial;
 	GLuint present_texture, present_fbo;
 	uint32_t present_width, present_height;
@@ -278,6 +283,19 @@ static const char blur_source[] =
     " c+=(texture(image,uv+dir*1.3846153846)+texture(image,uv-dir*1.3846153846))*0.3162162162;\n"
     " c+=(texture(image,uv+dir*3.2307692308)+texture(image,uv-dir*3.2307692308))*0.0702702703;\n"
     " pixel=c; }\n";
+
+static const char copy_source[] =
+    "#version 150\n"
+    "in vec2 uv; out vec4 pixel; uniform sampler2D image;\n"
+    "void main(){ pixel=texture(image,uv); }\n";
+static const char opaque_source[] =
+    "#version 150\n"
+    "in vec2 uv; out vec4 pixel; uniform sampler2D image;\n"
+    "void main(){ pixel=vec4(texture(image,uv).rgb,1.0); }\n";
+static const char fill_source[] =
+    "#version 150\n"
+    "in vec2 uv; out vec4 pixel; uniform vec4 tint;\n"
+    "void main(){ pixel=tint; }\n";
 
 // ARGON_GFX_TRACE: each renderer call, to find one that stalls
 static int gl_trace(void)
@@ -386,6 +404,25 @@ static GLuint compile(GLenum kind, const char *source)
 	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
 	if (!ok) { glDeleteShader(shader); return 0; }
 	return shader;
+}
+
+// a program over the common vertex shader and attribute slots, 0 if it does not build
+static GLuint quad_program(const char *source)
+{
+	GLuint vs = compile(GL_VERTEX_SHADER, vertex_source), fs = compile(GL_FRAGMENT_SHADER, source);
+	GLuint program;
+	GLint linked = 0;
+
+	if (!vs || !fs) return 0;
+	program = glCreateProgram();
+	glAttachShader(program, vs);
+	glAttachShader(program, fs);
+	glBindAttribLocation(program, 0, "position");
+	glBindAttribLocation(program, 1, "texcoord");
+	glLinkProgram(program);
+	glDeleteShader(vs); glDeleteShader(fs);
+	glGetProgramiv(program, GL_LINK_STATUS, &linked);
+	return linked ? program : 0;
 }
 
 static bool make_current(struct gl_renderer *r)
@@ -596,6 +633,11 @@ static bool initialize(struct gl_renderer *r, const char *gpu)
 	glGetProgramiv(r->blur_program, GL_LINK_STATUS, &linked);
 	if (!linked) return false;
 	r->blur_dir = glGetUniformLocation(r->blur_program, "dir");
+	r->copy_program = quad_program(copy_source);
+	r->opaque_program = quad_program(opaque_source);
+	r->fill_program = quad_program(fill_source);
+	if (!r->copy_program || !r->opaque_program || !r->fill_program) return false;
+	r->fill_color = glGetUniformLocation(r->fill_program, "tint");
 	glUseProgram(r->blur_program);
 	glUniform1i(glGetUniformLocation(r->blur_program, "image"), 0);
 	r->use_texture = glGetUniformLocation(r->program, "textured");
@@ -639,21 +681,39 @@ static void draw(struct gl_renderer *r, int x, int y, int width, int height,
 	                     x1,y0,u1,v0, x1,y1,u1,v1 };
 	glBindFramebuffer(GL_FRAMEBUFFER, r->target->fbo);
 	glViewport(0, 0, tw, th);
-	glUseProgram(r->program);
-	glUniform1i(r->use_texture, texture != 0);
-	glUniform1i(r->opaque, opaque);
-	glUniform1i(r->u_masked, r->mask_active);
-	glUniform1f(r->u_target_height, (float)th);
-	glUniform4f(r->color, ((color>>16)&255)/255.f, ((color>>8)&255)/255.f,
-	            (color&255)/255.f, (color>>24)/255.f);
+	const float red = ((color>>16)&255)/255.f, green = ((color>>8)&255)/255.f;
+	const float blue = (color&255)/255.f, alpha = (color>>24)/255.f;
+	if (!r->mask_active && !texture) {
+		glUseProgram(r->fill_program);
+		glUniform4f(r->fill_color, red, green, blue, opaque ? 1.f : alpha);
+	} else if (!r->mask_active && color == 0xffffffffu) {
+		glUseProgram(opaque ? r->opaque_program : r->copy_program);
+	} else {
+		glUseProgram(r->program);
+		glUniform1i(r->use_texture, texture != 0);
+		glUniform1i(r->opaque, opaque);
+		glUniform1i(r->u_masked, r->mask_active);
+		glUniform1f(r->u_target_height, (float)th);
+		glUniform4f(r->color, red, green, blue, alpha);
+	}
 	glBindTexture(GL_TEXTURE_2D, texture);
 	glBindVertexArray(r->vao);
 	glBindBuffer(GL_ARRAY_BUFFER, r->vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STREAM_DRAW);
 	if (blend) { glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
 	else glDisable(GL_BLEND);
+	// vc4 loads and stores every tile of the target for a draw without a scissor, however small
+	int sx = x < 0 ? 0 : x, sy = y < 0 ? 0 : y;
+	int ex = x+width > tw ? tw : x+width, ey = y+height > th ? th : y+height;
+	if (ex <= sx || ey <= sy) return;
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(sx, th-ey, ex-sx, ey-sy);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glDisable(GL_SCISSOR_TEST);
 }
+
+static void quad(struct gl_renderer *r, GLuint fbo, int fw, int fh, int x, int y, int w, int h,
+                 float u0, float v0, float u1, float v1, GLuint texture);
 
 // uploads only the boxes about to be drawn (buffer coordinates, NULL for all of it): anything
 // drawn from a client buffer is damage, so what the texture holds outside them is never shown
@@ -699,6 +759,8 @@ static bool dmabuf_unmap(struct buffer *buffer) { return true; }
 static void dmabuf_destroy(struct buffer *buffer)
 {
 	struct gl_dmabuf *d=(struct gl_dmabuf *)buffer;
+	for (unsigned i=0; i<ARRAY_LENGTH(d->renderer->copies); i++)
+		if (d->renderer->copies[i].owner == d) d->renderer->copies[i].owner = NULL;
 	PFNEGLDESTROYIMAGEKHRPROC destroy_image=(PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
 
 	if(make_current(d->renderer)) {
@@ -717,10 +779,51 @@ static void untrack(struct gl_upload *slot)
 	slot->tracked=false;
 }
 
+// Mesa's vc4 samples a linear import through a tiled shadow that it copies again, whole, before every
+// draw call that reads it. So an imported buffer is drawn once a frame into a texture of our own, and
+// everything else in the frame samples that. A window's buffers take turns, so slots are by size
+static GLuint frame_copy(struct gl_renderer *r, struct gl_dmabuf *d, uint32_t width, uint32_t height)
+{
+	const unsigned frame = r->presents + 1;
+	struct gl_copy *slot = NULL, *spare = NULL;
+
+	for (unsigned i=0; i<ARRAY_LENGTH(r->copies); i++) {
+		struct gl_copy *c = &r->copies[i];
+
+		if (c->stamp == frame) {
+			if (c->owner == d) return c->texture;
+			continue;
+		}
+		if (c->width == width && c->height == height) slot = c;
+		if (!spare || c->stamp < spare->stamp) spare = c;
+	}
+	if (!slot) slot = spare;
+	if (!slot) return d->texture;	// more windows than slots
+	if (slot->width != width || slot->height != height) {
+		if (slot->texture) glDeleteTextures(1, &slot->texture);
+		if (!slot->fbo) glGenFramebuffers(1, &slot->fbo);
+		glGenTextures(1, &slot->texture);
+		glBindTexture(GL_TEXTURE_2D, slot->texture);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+		glBindFramebuffer(GL_FRAMEBUFFER, slot->fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, slot->texture, 0);
+		slot->width = width, slot->height = height;
+	}
+	slot->owner = d, slot->stamp = frame;
+	glUseProgram(r->copy_program);
+	// v runs upwards here, so row 0 of the copy is the image's top row, as in the original
+	quad(r, slot->fbo, width, height, 0, 0, width, height, 0, 1, 1, 0, d->texture);
+	return slot->texture;
+}
+
 static bool upload_buffer(struct gl_renderer *r, struct wld_buffer *src, const pixman_box32_t *boxes, int count)
 {
 	if (src && src->impl==&gl_dmabuf_impl) {
-		r->active_upload=((struct gl_dmabuf *)src)->texture;
+		r->active_upload=frame_copy(r, (struct gl_dmabuf *)src, src->width, src->height);
 		return true;
 	}
 	if (!src || !src->width || !src->height || src->width > UINT32_MAX/4 ||
@@ -811,14 +914,9 @@ static void copy_box(struct gl_renderer *r, struct wld_buffer *src,
 	int x0 = b.x1+dx, y0=b.y1+dy;
 	int x1 = b.x2+dx, y1=b.y2+dy;
 	if (x1<=0 || y1<=0 || x0>=tw || y0>=th) return;
-	int sx=x0<0?0:x0, sy=y0<0?0:y0;
-	int ex=x1>tw?tw:x1, ey=y1>th?th:y1;
-	glEnable(GL_SCISSOR_TEST);
-	glScissor(sx, th-ey, ex-sx, ey-sy);
 	draw(r, x0,y0,w,h, (float)b.x1/src->width, (float)b.y1/src->height,
 	     (float)b.x2/src->width, (float)b.y2/src->height,
 	     r->active_upload, 0xffffffffu, src->format==WLD_FORMAT_XRGB8888, blend);
-	glDisable(GL_SCISSOR_TEST);
 }
 
 static uint32_t capabilities(struct wld_renderer *base, struct buffer *buffer)
@@ -1198,6 +1296,7 @@ static void destroy(struct wld_renderer *base)
 			if(r->blur_tex[i]) glDeleteTextures(1,&r->blur_tex[i]);
 		}
 		if(r->blur_program) glDeleteProgram(r->blur_program);
+		glDeleteProgram(r->copy_program); glDeleteProgram(r->opaque_program); glDeleteProgram(r->fill_program);
 		glDeleteBuffers(1,&r->vbo);
 		glDeleteVertexArrays(1,&r->vao); glDeleteProgram(r->program);
 		eglMakeCurrent(r->display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);

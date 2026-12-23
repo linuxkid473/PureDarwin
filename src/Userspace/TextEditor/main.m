@@ -449,6 +449,10 @@ static NSFont *editorFont(void)
     [w setContentView:v];
     [_windows addObject:w];
     [w makeKeyAndOrderFront:nil];
+    if (getenv("PD_DRAG_BENCH") != NULL) {
+        [w setFrame:NSMakeRect(300, 200, 900, 600) display:YES];
+        [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 target:self selector:@selector(benchDrag:) userInfo:w repeats:YES];
+    }
     if (getenv("PD_TYPE_BENCH") != NULL) {
         [w setFrame:[[NSScreen mainScreen] visibleFrame] display:YES];
         [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(benchType:) userInfo:v repeats:YES];
@@ -535,6 +539,15 @@ static NSFont *editorFont(void)
     [_windows removeObject:[note object]];
     if ([_windows count] == 0)
         [NSApp terminate:self];
+}
+
+// PD_DRAG_BENCH: the window carried round in a circle, as a drag would, without a pointer
+- (void)benchDrag:(NSTimer *)timer
+{
+    static double t;
+
+    t += 0.08;
+    [(NSWindow *)[timer userInfo] setFrameOrigin:NSMakePoint(500 + 300 * cos(t), 250 + 150 * sin(t))];
 }
 
 // PD_TYPE_BENCH: what one typed character costs
