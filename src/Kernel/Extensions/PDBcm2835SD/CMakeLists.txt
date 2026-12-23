@@ -5,6 +5,7 @@ set_property(TARGET PDBcm2835SD.kext PROPERTY OUTPUT_NAME PDBcm2835SD)
 target_sources(PDBcm2835SD.kext PRIVATE
     PDBcm2835SD.cpp
     PDBcm2835SDDisk.cpp
+    PDBcm2835SDHost.cpp
     bcm2835_emmc_bringup.c
 )
 

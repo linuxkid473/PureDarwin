@@ -4,6 +4,12 @@
 Written 2026-12-23. Nothing here is implemented. Hardware facts marked **check** are from memory and must be confirmed
 before code is written.
 
+## Where it was left (2026-12-23)
+
+Work stopped partway. The branch holds a first pass at phase 1 (an SDHOST backend for the SD card) and the start of
+phase 2 (`PDBcm2835Wifi`, SDIO on the Arasan controller). **None of it has been built or run.** `PDBcm2835Wifi` has no
+build files or Info.plist yet. Do not put a kernel from this branch on a card without testing the SD boot first.
+
 ## Start a session with this
 
 Branch `pd-arm-pi3b-wifi-bt` from `pd-arm-pi3b-gpu-video`, in its own worktree. Read this file, `README.md`,

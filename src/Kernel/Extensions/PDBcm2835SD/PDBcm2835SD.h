@@ -54,6 +54,29 @@ private:
 	IOLock           *fLock;
 	PDBcm2835SDDisk  *fDisk;
 
+	/* the card is on SDHOST, which leaves the Arasan controller to the Wi-Fi chip */
+	bool              fSdhost;
+	IOMemoryMap      *fHostMap;
+	volatile uint8_t *fHost;
+	uint32_t          fHostCoreHz;
+
+	uint32_t hostRead(uint32_t off) const
+	{
+		return *(volatile uint32_t *)(fHost + off);
+	}
+	void hostWrite(uint32_t off, uint32_t val) const
+	{
+		*(volatile uint32_t *)(fHost + off) = val;
+	}
+
+	bool     sdhostBringUp(void);
+	bool     sdhostSetClock(uint32_t targetHz);
+	bool     sdhostCommand(uint32_t cmd, uint32_t arg, uint32_t *resp);
+	bool     sdhostWaitReady(void);
+	IOReturn sdhostTransfer(bool write, UInt64 block, UInt32 nblks,
+	    IOMemoryDescriptor *buffer, UInt64 bufferOffset);
+	bool     firmwareClockRate(uint32_t tag, uint32_t clock, uint32_t *hz);
+
 	uint32_t fRCA;              /* card address, already shifted for the arg */
 	uint64_t fBlockCount;
 	bool     fBlockAddressed;   /* SDHC/SDXC address in blocks, not bytes */
@@ -72,6 +95,7 @@ private:
 	bool     firmwareEmmcClock(uint32_t *hz);
 	volatile uint8_t *blockBase(int blk) const;
 	bool     setClock(uint32_t targetHz);
+	void     setBusWidth4(void);
 	bool     waitForInterrupt(uint32_t mask, uint32_t timeoutUs);
 	bool     sendCommand(uint32_t cmd, uint32_t arg, uint32_t *resp);
 	bool     sendAppCommand(uint32_t cmd, uint32_t arg, uint32_t *resp);

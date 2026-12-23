@@ -7,6 +7,7 @@
 #include <libkern/OSAtomic.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <pexpert/pexpert.h>
 #include <stdarg.h>
 
 #include "bcm2835_emmc_bringup.h"
@@ -70,40 +71,7 @@ OSDefineMetaClassAndStructors(PDBcm2835SD, IOService);
 #define kINT_CMD_DONE           (1u << 0)
 #define kINT_ERROR_MASK         0x017f0000u
 
-/* CMDTM */
-#define kCMD_INDEX_SHIFT        24
-#define kCMD_ISDATA             (1u << 21)
-#define kCMD_IXCHK_EN           (1u << 20)
-#define kCMD_CRCCHK_EN          (1u << 19)
-#define kCMD_RSPNS_NONE         (0u << 16)
-#define kCMD_RSPNS_136          (1u << 16)
-#define kCMD_RSPNS_48           (2u << 16)
-#define kCMD_RSPNS_48B          (3u << 16)
-#define kTM_MULTI_BLOCK         (1u << 5)
-#define kTM_DAT_DIR_CARD_TO_HOST (1u << 4)
-#define kTM_AUTO_CMD12          (1u << 2)
-#define kTM_BLKCNT_EN           (1u << 1)
-
-/*
- * Command encodings. The response-type flags are part of the command word
- * because the controller needs to be told what to expect; getting them wrong
- * makes the block behave erratically rather than reporting an error.
- */
-#define CMD(idx, flags)         (((uint32_t)(idx) << kCMD_INDEX_SHIFT) | (flags))
-#define kCMD_GO_IDLE            CMD(0,  kCMD_RSPNS_NONE)
-#define kCMD_ALL_SEND_CID       CMD(2,  kCMD_RSPNS_136 | kCMD_CRCCHK_EN)
-#define kCMD_SEND_REL_ADDR      CMD(3,  kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kCMD_SELECT_CARD        CMD(7,  kCMD_RSPNS_48B | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kCMD_SEND_IF_COND       CMD(8,  kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kCMD_SEND_CSD           CMD(9,  kCMD_RSPNS_136 | kCMD_CRCCHK_EN)
-#define kCMD_SET_BLOCKLEN       CMD(16, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kCMD_READ_SINGLE        CMD(17, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN | kCMD_ISDATA | kTM_DAT_DIR_CARD_TO_HOST)
-#define kCMD_READ_MULTI         CMD(18, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN | kCMD_ISDATA | kTM_DAT_DIR_CARD_TO_HOST | kTM_MULTI_BLOCK | kTM_BLKCNT_EN | kTM_AUTO_CMD12)
-#define kCMD_WRITE_SINGLE       CMD(24, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN | kCMD_ISDATA)
-#define kCMD_WRITE_MULTI        CMD(25, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN | kCMD_ISDATA | kTM_MULTI_BLOCK | kTM_BLKCNT_EN | kTM_AUTO_CMD12)
-#define kCMD_APP_CMD            CMD(55, kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kACMD_SET_BUS_WIDTH     CMD(6,  kCMD_RSPNS_48  | kCMD_CRCCHK_EN | kCMD_IXCHK_EN)
-#define kACMD_SD_SEND_OP_COND   CMD(41, kCMD_RSPNS_48)
+#include "PDBcm2835SDRegs.h"
 
 /*
  * The EMMC base clock is not discoverable through any register, so it has to
@@ -145,31 +113,45 @@ PDBcm2835SD::start(IOService *provider)
 	}
 	IOLog("PDBcm2835SD: peripheral base 0x%x\n", (unsigned)fPeriphBase);
 
-	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-		(IOPhysicalAddress)(fPeriphBase + 0x300000), kEMMCSize, kIODirectionOutIn);
-	if (desc == NULL) {
-		return false;
-	}
-	fRegMap = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-	desc->release();
-	if (fRegMap == NULL) {
-		IOLog("PDBcm2835SD: cannot map EMMC at 0x%x\n",
-		      (unsigned)(fPeriphBase + 0x300000));
-		return false;
-	}
-	fRegs = (volatile uint8_t *)fRegMap->getVirtualAddress();
-
 	fLock = IOLockAlloc();
 	if (fLock == NULL) {
 		return false;
 	}
 
-	IOLog("PDBcm2835SD: EMMC host version 0x%x\n", read32(kSLOTISR_VER));
-
-	if (!bringUpController() || !identifyCard()) {
-		IOLog("PDBcm2835SD: no usable card\n");
-		return false;
+	/* boot-arg pdsd=emmc keeps the card on the Arasan controller */
+	char which[16] = { 0 };
+	PE_parse_boot_argn("pdsd", which, sizeof(which));
+	if (strncmp(which, "emmc", sizeof(which)) != 0) {
+		fSdhost = sdhostBringUp() && identifyCard();
+		if (!fSdhost) {
+			IOLog("PDBcm2835SD: no card on SDHOST, trying the EMMC controller\n");
+		}
 	}
+
+	if (!fSdhost) {
+		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+			(IOPhysicalAddress)(fPeriphBase + 0x300000), kEMMCSize, kIODirectionOutIn);
+		if (desc == NULL) {
+			return false;
+		}
+		fRegMap = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+		desc->release();
+		if (fRegMap == NULL) {
+			IOLog("PDBcm2835SD: cannot map EMMC at 0x%x\n",
+			      (unsigned)(fPeriphBase + 0x300000));
+			return false;
+		}
+		fRegs = (volatile uint8_t *)fRegMap->getVirtualAddress();
+
+		IOLog("PDBcm2835SD: EMMC host version 0x%x\n", read32(kSLOTISR_VER));
+
+		if (!bringUpController() || !identifyCard()) {
+			IOLog("PDBcm2835SD: no usable card\n");
+			return false;
+		}
+	}
+	/* the Wi-Fi driver takes the Arasan controller only when the card is not on it */
+	setProperty("pd-card-on-sdhost", fSdhost);
 
 	IOLog("PDBcm2835SD: %llu blocks of 512 bytes (%llu MB), %s addressing%s\n",
 	    fBlockCount, (fBlockCount * 512) / (1024 * 1024),
@@ -211,6 +193,8 @@ PDBcm2835SD::free(void)
 	OSSafeReleaseNULL(fRegMap);
 	OSSafeReleaseNULL(fGPIOMap);
 	OSSafeReleaseNULL(fCPRMANMap);
+	OSSafeReleaseNULL(fHostMap);
+	fHost = NULL;
 	fRegs = NULL;
 	fGPIORegs = NULL;
 	fCPRMANRegs = NULL;
@@ -299,7 +283,7 @@ pd_map_block(IOPhysicalAddress phys, IOByteCount len, volatile uint8_t **outBase
  * buffer below 1 GiB and is passed as a bus address with the 0xC0000000 alias.
  */
 bool
-PDBcm2835SD::firmwareEmmcClock(uint32_t *hz)
+PDBcm2835SD::firmwareClockRate(uint32_t tag, uint32_t clock, uint32_t *hz)
 {
 	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, 4096, 0x3FFFF000ULL);
@@ -324,9 +308,9 @@ PDBcm2835SD::firmwareEmmcClock(uint32_t *hz)
 
 	uint32_t i = 0;
 	m[i++] = 0; m[i++] = 0;
-	m[i++] = 0x00038001; m[i++] = 8; m[i++] = 8; m[i++] = 1; m[i++] = 1;      // EMMC clock on
+	m[i++] = 0x00038001; m[i++] = 8; m[i++] = 8; m[i++] = clock; m[i++] = 1;      // clock on
 	uint32_t rateTag = i;
-	m[i++] = 0x00030002; m[i++] = 8; m[i++] = 8; m[i++] = 1; m[i++] = 0;      // EMMC base rate
+	m[i++] = tag; m[i++] = 8; m[i++] = 8; m[i++] = clock; m[i++] = 0;
 	m[i++] = 0;
 	m[0] = i * 4;
 	OSMemoryBarrier();
@@ -350,6 +334,12 @@ PDBcm2835SD::firmwareEmmcClock(uint32_t *hz)
 	map->release();
 	buf->release();
 	return ok;
+}
+
+bool
+PDBcm2835SD::firmwareEmmcClock(uint32_t *hz)
+{
+	return firmwareClockRate(0x00030002, 1, hz);
 }
 
 bool
@@ -394,6 +384,10 @@ PDBcm2835SD::bringUpController(void)
 bool
 PDBcm2835SD::setClock(uint32_t targetHz)
 {
+	if (fHost != NULL && fRegs == NULL) {
+		return sdhostSetClock(targetHz);
+	}
+
 	uint32_t divisor = 1;
 	while ((fBaseClockHz / divisor) > targetHz && divisor < 0x400) {
 		divisor <<= 1;
@@ -456,6 +450,10 @@ PDBcm2835SD::waitForInterrupt(uint32_t mask, uint32_t timeoutUs)
 bool
 PDBcm2835SD::sendCommand(uint32_t cmd, uint32_t arg, uint32_t *resp)
 {
+	if (fRegs == NULL) {
+		return sdhostCommand(cmd, arg, resp);
+	}
+
 	/* Wait for the command line, and the data line too if this moves data. */
 	uint32_t busy = kST_CMD_INHIBIT;
 	if ((cmd & kCMD_ISDATA) != 0 || (cmd & 0x30000u) == kCMD_RSPNS_48B) {
@@ -550,7 +548,9 @@ PDBcm2835SD::identifyCard(void)
 	 */
 	bool sdV2 = sendCommand(kCMD_SEND_IF_COND, 0x1aa, resp) &&
 	    ((resp[0] & 0xfff) == 0x1aa);
-	write32(kINTERRUPT, 0xffffffff);
+	if (fRegs != NULL) {
+		write32(kINTERRUPT, 0xffffffff);
+	}
 
 	/*
 	 * ACMD41 until the card leaves initialisation. Bit 31 of the response is
@@ -597,7 +597,7 @@ PDBcm2835SD::identifyCard(void)
 
 	/* Four-bit bus; harmless to skip if the card refuses. */
 	if (sendAppCommand(kACMD_SET_BUS_WIDTH, 2, resp)) {
-		write32(kCONTROL0, read32(kCONTROL0) | (1u << 1));
+		setBusWidth4();
 	}
 
 	if (!sendCommand(kCMD_SET_BLOCKLEN, 512, resp)) {
@@ -605,6 +605,16 @@ PDBcm2835SD::identifyCard(void)
 	}
 
 	return setClock(kTransferClockHz);
+}
+
+void
+PDBcm2835SD::setBusWidth4(void)
+{
+	if (fRegs != NULL) {
+		write32(kCONTROL0, read32(kCONTROL0) | (1u << 1));
+	} else {
+		hostWrite(0x38, hostRead(0x38) | (1u << 2));     /* HCFG: 4-bit card bus */
+	}
 }
 
 IOReturn
@@ -667,7 +677,7 @@ IOReturn
 PDBcm2835SD::readWrite(bool write, UInt64 block, UInt64 nblks,
     IOMemoryDescriptor *buffer)
 {
-	if (fRegs == NULL || buffer == NULL) {
+	if ((fRegs == NULL && !fSdhost) || buffer == NULL) {
 		return kIOReturnNoDevice;
 	}
 	if (write && fReadOnly) {
@@ -687,7 +697,9 @@ PDBcm2835SD::readWrite(bool write, UInt64 block, UInt64 nblks,
 	while (done < nblks) {
 		UInt32 chunk = (UInt32)min(nblks - done, (UInt64)kMaxBlocksPerTransfer);
 
-		ret = transferBlocks(write, block + done, chunk, buffer, done * 512);
+		ret = fSdhost
+		    ? sdhostTransfer(write, block + done, chunk, buffer, done * 512)
+		    : transferBlocks(write, block + done, chunk, buffer, done * 512);
 		if (ret != kIOReturnSuccess) {
 			IOLog("PDBcm2835SD: %s failed at block %llu\n",
 			    write ? "write" : "read", block + done);
