@@ -245,6 +245,11 @@ NSString *PDGraphics(void)
 {
     __block NSString *result = nil;
 
+    // the Raspberry Pi's GPU is no PCI device, its driver says it is there
+    eachService("PDDRMvc4", ^(io_service_t d) {
+        result = @"Broadcom VideoCore IV";
+    });
+
     eachService("IOPCIDevice", ^(io_service_t d) {
         NSString *model;
 

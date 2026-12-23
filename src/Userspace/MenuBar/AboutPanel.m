@@ -255,6 +255,11 @@ static NSString *graphics(void)
     io_service_t dev;
     NSString *result = nil;
 
+    // the Raspberry Pi's GPU is no PCI device, its driver says it is there
+    if ((dev = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("PDDRMvc4"))) != IO_OBJECT_NULL) {
+        IOObjectRelease(dev);
+        return @"Broadcom VideoCore IV";
+    }
     if (IOServiceGetMatchingServices(MACH_PORT_NULL, IOServiceMatching("IOPCIDevice"), &iter) != KERN_SUCCESS)
         return NSLocalizedString(@"Unknown", @"");
     while (result == nil && (dev = IOIteratorNext(iter)) != IO_OBJECT_NULL) {

@@ -268,6 +268,36 @@ GLEOF
       -e 's|^    sysctl((int\[\]) { CTL_HW, HW_PAGESIZE }, 2, \&info->pageSize, \&length, NULL, 0);$|&\n#ifdef __APPLE__\n    { vm_size_t hps = 0; if (host_page_size(mach_host_self(), \&hps) == KERN_SUCCESS \&\& hps) info->pageSize = (uint32_t) hps; }\n#endif|' \
       src/common/impl/FFPlatform_unix.c
 
+    # no IOGraphics detection (above), but the Raspberry Pi's VideoCore is known by its driver
+    cat > src/detection/gpu/gpu_nosupport.c <<'NOGPUEOF'
+#include "gpu.h"
+#include <IOKit/IOKitLib.h>
+
+const char* ffDetectGPUImpl(FF_A_UNUSED const FFGPUOptions* options, FFlist* gpus)
+{
+    io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("PDDRMvc4"));
+    if (service == IO_OBJECT_NULL)
+        return "Not supported on this platform";
+    IOObjectRelease(service);
+
+    FFGPUResult* gpu = FF_LIST_ADD(FFGPUResult, *gpus);
+    ffStrbufInitStatic(&gpu->vendor, FF_GPU_VENDOR_NAME_BROADCOM);
+    ffStrbufInitStatic(&gpu->name, "VideoCore IV");
+    ffStrbufInitStatic(&gpu->driver, "vc4");
+    ffStrbufInit(&gpu->platformApi);
+    ffStrbufInit(&gpu->memoryType);
+    gpu->index = FF_GPU_INDEX_UNSET;
+    gpu->temperature = FF_GPU_TEMP_UNSET;
+    gpu->coreCount = FF_GPU_CORE_COUNT_UNSET;
+    gpu->coreUsage = FF_GPU_CORE_USAGE_UNSET;
+    gpu->type = FF_GPU_TYPE_INTEGRATED;
+    gpu->dedicated.total = gpu->dedicated.used = gpu->shared.total = gpu->shared.used = FF_GPU_VMEM_SIZE_UNSET;
+    gpu->deviceId = ffGPUGeneral2Id(0x2837);
+    gpu->frequency = FF_GPU_FREQUENCY_UNSET;
+    return NULL;
+}
+NOGPUEOF
+
     cat > src/detection/gpu/gpu_apple.m <<'GPUEOF'
 #include "gpu.h"
 

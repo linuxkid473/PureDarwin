@@ -535,7 +535,22 @@ void
 PDArmPlatformExpert::processTopLevel(IORegistryEntry *root)
 {
 	super::processTopLevel(root);
-	if (root == NULL || pd_platform_is_bcm283x()) return;
+	if (root == NULL) return;
+	if (pd_platform_is_bcm283x()) {
+		// xnu-loader calls every machine a PureDarwin Virtual Machine. The Pi's own tree has its
+		// model, carried as pd,board-model
+		OSData *m = OSDynamicCast(OSData, root->getProperty("pd,board-model"));
+		IORegistryEntry *product = m != NULL && m->getLength() > 1 ? IORegistryEntry::fromPath("/product", gIODTPlane) : NULL;
+
+		if (product != NULL) {
+			char name[64];
+
+			strlcpy(name, (const char *)m->getBytesNoCopy(), pd_min(sizeof(name), (size_t)m->getLength() + 1));
+			pd_set_string(product, "product-name", name);
+			product->release();
+		}
+		return;
+	}
 
 	// a real board keeps its tree's identity, target-type and /product name come from it too
 	if (!pd_root_is_qemu(root) && !pd_root_is_acpi(root)) {
