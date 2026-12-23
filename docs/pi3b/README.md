@@ -450,8 +450,8 @@ projects; their changes are carried here as patches. `docs/pi3b/` is documentati
 
 ## Desktop speed at 1080p (branch `pd-arm-pi3b-perf`)
 
-Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_BENCH=1` (Dock) and, in a throwaway
-build of Text Editor, a timer that typed into a maximised window.
+Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_BENCH=1` (Dock) and
+`PD_TYPE_BENCH=1` (Text Editor types into a maximised window by itself).
 
 | | Before | After |
 |---|---|---|
