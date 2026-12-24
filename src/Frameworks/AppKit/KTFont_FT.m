@@ -331,12 +331,25 @@ static CGFloat KTKern(FT_Face face, CGFloat size, CGGlyph first, CGGlyph second)
    if(!previous || face==NULL)
       return NSZeroPoint;
 
-   KTSetSize(face, _size);
-   if(current)
-      kern=KTKern(face, _size, previous, current);
-   if(kern!=0)
+   // every pair of every string drawn asks, and the answer takes setting the face's size and walking its
+   // kerning tables; the last ones are kept, per thread
+   static __thread struct { FT_Face face; float size; uint32_t pair; float x; BOOL kerned; } known[2048];
+   uint32_t pair=(uint32_t)previous<<16|current;
+   unsigned slot=(pair*2654435761u^(uint32_t)((uintptr_t)face>>4)^(uint32_t)(_size*64))%2048;
+
+   if(known[slot].face!=face || known[slot].pair!=pair || known[slot].size!=(float)_size){
+      KTSetSize(face, _size);
+      if(current)
+         kern=KTKern(face, _size, previous, current);
+      known[slot].face=face;
+      known[slot].pair=pair;
+      known[slot].size=_size;
+      known[slot].kerned=kern!=0;
+      known[slot].x=KTAdvance(face, previous)+kern;
+   }
+   if(known[slot].kerned)
       *isNominalp=NO;
-   return NSMakePoint(KTAdvance(face, previous)+kern, 0);
+   return NSMakePoint(known[slot].x, 0);
 }
 
 -(NSString *)description {

@@ -179,6 +179,30 @@ FT_Face O2FontFreeTypeFace(O2Font_freetype *self) {
    return _face;
 }
 
+// the characters the face's charmap maps, built on first use. AppKit asks before drawing text and looks
+// for another font only for a character missing here
+-(NSCharacterSet *)coveredCharacterSet {
+   O2FreeTypeGuard();
+   if(_coveredCharSet==nil && _ftEncoding==FT_ENCODING_UNICODE){
+    NSMutableCharacterSet *set=[[NSMutableCharacterSet alloc] init];
+    FT_UInt  glyph;
+    FT_ULong code=FT_Get_First_Char(_face,&glyph);
+    FT_ULong start=code,end=code;
+
+    while(glyph!=0){
+     code=FT_Get_Next_Char(_face,code,&glyph);
+     if(glyph!=0 && code==end+1){
+      end=code;
+      continue;
+     }
+     [set addCharactersInRange:NSMakeRange(start,end-start+1)];
+     start=end=code;
+    }
+    _coveredCharSet=set;
+   }
+   return _coveredCharSet;
+}
+
 -(void)fetchAdvances {
    O2FreeTypeGuard();
    if(_advances!=NULL)

@@ -1,4 +1,5 @@
 #import <Onyx2D/O2argb8u.h>
+#import <Onyx2D/O2neon.h>
 
 void O2ApplyCoverageAndMaskToSpan_largb8u_PRE(O2argb8u *dst,uint32_t icoverage,uint8_t *mask,O2argb8u *src,int length){
    int i;
@@ -23,6 +24,14 @@ void O2ApplyCoverageToSpan_largb8u_PRE(O2argb8u *dst,int coverage,O2argb8u *src,
    }
    else {
     int oneMinusCoverage=inverseCoverage(coverage);
+#ifdef O2_NEON
+    {
+     int done=o2n_copy_coverage(src,dst,coverage,length);
+     src+=done;
+     dst+=done;
+     length-=done;
+    }
+#endif
    
     for(i=0;i<length;i++,src++,dst++){
      O2argb8u r=*src;
@@ -38,6 +47,14 @@ void O2argb8u_sover_by_coverage(O2argb8u *src,O2argb8u *dst,unsigned coverage,in
 #if 1
 // Passes Visual Test
    int i;
+#ifdef O2_NEON
+   {
+    int done=coverage==256?o2n_sover(src,dst,length):o2n_sover_coverage(src,dst,coverage,length);
+    src+=done;
+    dst+=done;
+    length-=done;
+   }
+#endif
    
    if(coverage==256){
     for(i=0;i<length;i++,src++,dst++){
@@ -164,6 +181,14 @@ void O2argb8u_copy_by_coverage(O2argb8u *src,O2argb8u *dst,unsigned coverage,int
    }
    else {
     uint32_t oneMinusCoverage=inverseCoverage(coverage);
+#ifdef O2_NEON
+    {
+     int done=o2n_copy_coverage(src,dst,coverage,length);
+     src+=done;
+     dst+=done;
+     length-=done;
+    }
+#endif
     
     for(i=0;i<length;i++,src++,dst++){
      uint32_t srb=*(uint32_t *)src;
@@ -197,6 +222,14 @@ void O2BlendSpanNormal_8888(O2argb8u *src,O2argb8u *dst,int length){
 #if 1
 // Passes Visual Test
    int i;
+#ifdef O2_NEON
+   {
+    int done=o2n_blend_normal(src,dst,length);
+    src+=done;
+    dst+=done;
+    length-=done;
+   }
+#endif
    
    for(i=0;i<length;i++,src++,dst++){
     uint32_t srb=*(uint32_t *)src;

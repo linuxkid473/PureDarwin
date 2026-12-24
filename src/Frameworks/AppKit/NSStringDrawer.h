@@ -17,6 +17,9 @@ extern const float NSStringDrawerLargeDimension;
     NSTextStorage *_textStorage;
     NSLayoutManager *_layoutManager;
     NSTextContainer *_textContainer;
+    // strings already laid out, each in a drawer of its own, with what they were laid out from
+    NSStringDrawer **_laidOut;
+    NSArray **_laidOutKeys;
 }
 
 + (NSStringDrawer *)sharedStringDrawer;

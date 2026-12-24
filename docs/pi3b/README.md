@@ -559,3 +559,28 @@ The loader change is in `kernel8.img` on the card's boot partition, not in the k
 About This PureDarwin, Settings and `fastfetch` name the GPU as Broadcom VideoCore IV (found by its driver, it is
 no PCI device), and the machine takes its name from the firmware's device tree instead of "PureDarwin Virtual
 Machine".
+
+## Drawing and text speed (branch `pd-arm-pi3b-perf`)
+
+Onyx2D and AppKit changes, built with their usual flags, measured on the Pi 3B before and after:
+
+| What | Before | After |
+|---|---|---|
+| 300 filled ellipses | 6.9 s | 0.47 s |
+| Image scaled up to 1280x720, 4 times | 906 ms | 235 ms |
+| 600 strings drawn at a point | 1.08 s | 0.68 s |
+| 300 strings drawn in a rect | 1.10 s | 0.48 s |
+| 5 app starts that measure one string | 19.3 s | 4.6 s |
+| 10 characters typed into a 60 line text view | 0.97 s | 1.02 s (no gain) |
+
+The causes: the rasteriser wrote every short edge into each pixel up to the right of the viewport;
+Onyx2D never said which characters a font has, so AppKit searched every installed font (which also
+means fallback fonts, Japanese for one, now work); each string was laid out again on every draw; kerning
+was looked up in the font tables for every pair. Span blending, halving and bilinear scaling use NEON.
+Against the old rendering only the right edge of shrunk images differs: the old span reader subtracted
+from an unsigned width there and read pixels outside the row.
+
+Building the system library and frameworks at `-O3` was tried and dropped: with libSystem optimised
+`libcommonCrypto` returned zeros and crashed, and `libsystem_c` no longer exported `digittoint`.
+
+On the card the previous binaries are kept as `Onyx2D.prefonts` and `AppKit.prefonts`.

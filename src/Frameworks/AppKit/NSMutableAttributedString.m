@@ -118,12 +118,13 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
                 [string getCharacters:chars range:testRange];
                 for (int i = 0; i < testRange.length; ++i) {
                     unichar charToTest = chars[i];
-                    // No need to process blanks
-                    if ([blankChars characterIsMember:charToTest] == NO && [controlChars characterIsMember:charToTest] == NO) {
+                    // No need to process blanks, or surrogates: half a character has no font of its own
+                    if ((charToTest < 0xD800 || charToTest > 0xDFFF) && [blankChars characterIsMember:charToTest] == NO && [controlChars characterIsMember:charToTest] == NO) {
                         if (fontCharSet == nil) {
                             fontCharSet = [font coveredCharacterSet];
                         }
-                        if ([fontCharSet characterIsMember:charToTest] == NO) {
+                        // a font that cannot say what it covers is taken as is
+                        if (fontCharSet != nil && [fontCharSet characterIsMember:charToTest] == NO) {
                             NSFont *substitute = [self _bestFontForCharacter:charToTest userFont:font];
                             if (substitute) {
                                 [self addAttribute:NSFontAttributeName value:substitute range:NSMakeRange(i+testRange.location, 1)];

@@ -21,6 +21,7 @@
  * THE USE OR OTHER DEALINGS IN THE MATERIALS.
  */
 #import <Onyx2D/O2Context_builtin.h>
+#import <Onyx2D/O2neon.h>
 #include <time.h>
 #import <Onyx2D/O2MutablePath.h>
 #import <Onyx2D/O2Image.h>
@@ -2099,46 +2100,39 @@ void O2DContextFillEdgesOnSurface(O2Context_builtin *self,O2Surface *surface,O2I
      int *windptr=winding+(scanx<<shiftNumberOfSamples);
             
      O2Float *pre=edge->samples;
+
+     // Each sample is recorded once, at the first pixel where it lies right of the edge: normalX is negative, so
+     // it stays right of it from there on, and the pixels are summed from left to right below. An edge then costs
+     // the pixels it crosses, not every pixel up to the right of the viewport.
+     int pending[MAX_SAMPLES],count=0,i;
+
+     for(i=belowY;i<aboveY;i++)
+      pending[count++]=i;
             
      for(;;pcxnormal+=normalX,windptr+=numberOfSamples){
-      /*
-        Some edges do have pcxnormal>edge->maxSample when the normalX is less than zero
-        we should be able to eliminate that condition prior to the loop to avoid an iteration.
-        
-        For now they just end up in the general loop
-       */
-       
-      if(increase[scanx]==INT_MAX)
-       increase[scanx]=0;
-                       
       if(pcxnormal<=edge->minSample){
-        windptr[belowY]+=direction;
-                                   
-        if(aboveY!=numberOfSamples)
-         windptr[aboveY]-=direction;
-        else if(belowY==0){
-         increase[scanx]+=direction;
-         break;
-        }
-       }
-       else {
-        int idx=belowY;
+       for(i=0;i<count;i++)
+        windptr[pending[i]]+=direction;
+       increase[scanx]=0;
+       break;
+      }
+      if(pcxnormal<=edge->maxSample){
+       int kept=0;
 
-         while(idx<aboveY){
-          if(pcxnormal<=pre[idx]){
-           windptr[idx]+=direction;
-           windptr[idx+1]-=direction;
-          }
-                         
-          idx++;
-         }
-          
-        if(aboveY==numberOfSamples){
-         // if we overwrote past the last value, undo it, this is cheaper than not writing it
-         if(pcxnormal<=pre[idx-1])
-          windptr[idx]+=direction;
+       for(i=0;i<count;i++){
+        int idx=pending[i];
+
+        if(pcxnormal<=pre[idx]){
+         windptr[idx]+=direction;
+         increase[scanx]=0;
         }
+        else
+         pending[kept++]=idx;
        }
+       count=kept;
+       if(count==0)
+        break;
+      }
 
       scanx++;
       if(scanx==xlimit)
@@ -2159,10 +2153,12 @@ void O2DContextFillEdgesOnSurface(O2Context_builtin *self,O2Surface *surface,O2I
       break;
      }
          
- 	int accum=0;
+    // how many edges each sample is right of, carried from left to right
+    int running[MAX_SAMPLES];
+
+    memset(running,0,numberOfSamples*sizeof(int));
 
     int *windptr=winding+((increase-self->_increase)<<shiftNumberOfSamples);
-    int *windend=windptr+numberOfSamples;
     
     CoverageNode *node;
     for(node=currentCoverage;node!=NULL;){
@@ -2174,26 +2170,21 @@ void O2DContextFillEdgesOnSurface(O2Context_builtin *self,O2Surface *surface,O2I
     currentCoverage=NULL;    
 
     for(;increase<maxAdvance;){
-     int total=accum;
-     int coverage=0;
+     int coverage=0,i;
 
      if(fillRuleMask==1){
-      do{       
-       total+=*windptr;
-       
-       coverage+=(total&0x01);
-
-       *windptr++=0;
-      }while(windptr<windend);
+      for(i=0;i<numberOfSamples;i++){
+       running[i]+=windptr[i];
+       windptr[i]=0;
+       coverage+=running[i]&0x01;
+      }
      }
      else {
-      do{
-       total+=*windptr;
-       
-       coverage+=total?1:0;
-
-       *windptr++=0;
-      }while(windptr<windend);
+      for(i=0;i<numberOfSamples;i++){
+       running[i]+=windptr[i];
+       windptr[i]=0;
+       coverage+=running[i]!=0;
+      }
      }
 
      int *advance=increase+1;
@@ -2226,10 +2217,8 @@ void O2DContextFillEdgesOnSurface(O2Context_builtin *self,O2Surface *surface,O2I
       node->length=(advance-increase);
      }
      
-     windend+=(advance-increase)<<shiftNumberOfSamples;
-     windptr=windend-numberOfSamples;
+     windptr+=(advance-increase)<<shiftNumberOfSamples;
 
-     accum+=*increase;
      *increase=INT_MAX;
      increase=advance;
     }
@@ -2595,7 +2584,11 @@ void O2ContextSetPaint(O2Context_builtin *self,O2PaintRef paint) {
        // the arithmetic of O2BlendSpanNormal_8888 with one source, applied in place
        uint32_t srb=packed&0x00FF00FF,sag=(packed>>8)&0x00FF00FF,sa=255-(packed>>24);
 
-       for(j=0;j<length;j++){
+       j=0;
+#ifdef O2_NEON
+       j=o2n_fill_over(words,packed,length);
+#endif
+       for(;j<length;j++){
         uint32_t d=words[j],drb=d&0x00FF00FF,dag=(d>>8)&0x00FF00FF;
         uint32_t rb=srb+Mul8x2(drb,sa),ag=sag+Mul8x2(dag,sa);
         O2argb8u r;

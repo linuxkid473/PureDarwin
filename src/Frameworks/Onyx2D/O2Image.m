@@ -28,6 +28,7 @@
  *-------------------------------------------------------------------*/
 
 #import <Onyx2D/O2Image.h>
+#import <Onyx2D/O2neon.h>
 #import <Onyx2D/O2Surface.h>
 #import <Onyx2D/O2ColorSpace.h>
 #import <Onyx2D/O2DataProvider.h>
@@ -427,7 +428,12 @@ static void O2ImageFreeBytes(void *info,const void *data,size_t size) {
         if(direct!=NULL && direct!=rows+row*_width)
          memcpy(rows+row*_width,direct,_width*sizeof(O2argb8u));
        }
-       for(x=0;x<w;x++){
+       x=0;
+#ifdef O2_NEON
+       // whole pairs only, an odd last column repeats itself
+       x=o2n_halve(rows,rows+_width,pixels+y*w,(int)(_width/2));
+#endif
+       for(;x<w;x++){
         size_t x1=(2*x+1<_width)?2*x+1:2*x;
         O2argb8u a=rows[2*x],b=rows[x1],c=rows[_width+2*x],d=rows[_width+x1];
 
@@ -1296,7 +1302,9 @@ ONYX2D_STATIC_INLINE void O2ImageReadTileSpanExtendEdge_largb8u_PRE(O2Image *sel
      span[i]=direct[0];
    }   
 
-   int chunk=RI_MIN(length-i,self->_width-u);
+   // none when u is past the right edge. The width is unsigned: without the cast that difference wrapped to a huge one
+   // and the pixels past the row, or past the image, were read
+   int chunk=RI_MAX(0,RI_MIN(length-i,(int)self->_width-u));
    direct=self->_read_argb8u(self,u,v,span+i,chunk);
    if(direct!=NULL) {
     int k;
@@ -1328,7 +1336,9 @@ void O2ImageReadTileSpanExtendEdge__largb32f_PRE(O2Image *self,int u, int v, O2a
      span[i]=direct[0];
    }
    
-   int chunk=RI_MIN(length-i,self->_width-u);
+   // none when u is past the right edge. The width is unsigned: without the cast that difference wrapped to a huge one
+   // and the pixels past the row, or past the image, were read
+   int chunk=RI_MAX(0,RI_MIN(length-i,(int)self->_width-u));
    direct=O2Image_read_argb32f(self,u,v,span+i,chunk);
    if(direct!=NULL) {
     int k;
@@ -1470,6 +1480,21 @@ void O2ImageBilinear_largb8u_PRE(O2Image *self,int x, int y,O2argb8u *span,int l
 
    du*=COVERAGE_MULTIPLIER_FLOAT;
    dv*=COVERAGE_MULTIPLIER_FLOAT;
+
+#ifdef O2_NEON
+   // without rotation a span reads just two rows, taken whole when the pixels can be read in place
+   if(b==0 && self->_width>1){
+    int       v=((int)dv)>>8;
+    O2argb8u  unused;
+    O2argb8u *row0=self->_read_argb8u(self,0,RI_INT_CLAMP(v,0,(int)self->_height-1),&unused,0);
+    O2argb8u *row1=self->_read_argb8u(self,0,RI_INT_CLAMP(v+1,0,(int)self->_height-1),&unused,0);
+
+    if(row0!=NULL && row1!=NULL){
+     o2n_bilinear_row((const uint32_t *)row0,(const uint32_t *)row1,(int)self->_width,du,a,(int)dv&0xFF,(uint32_t *)span,length);
+     return;
+    }
+   }
+#endif
    
    for(i=0;i<length;i++,x++){
     int uvx=du;
