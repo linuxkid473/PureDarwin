@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # Darwin 25 on the Raspberry Pi 3B (BCM2837): port notes
 
-Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`. Each later branch is on top of the one before:
+Branch `pd-arm-pi3b` holds all of the port and has `main` up to `03eebbd96` merged in (2026-12-24). On the board that
+build was reported working as intended. It was built from these branches, each on top of the one before:
 `pd-arm-pi3b-vc4` (GPU, Ethernet, console boot), `pd-arm-pi3b-gpu-video` and `pd-arm-pi3b-native-video` (hardware video),
 `pd-arm-pi3b-perf` (speed and memory).
 
