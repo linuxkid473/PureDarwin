@@ -491,6 +491,15 @@ static NSScreen *PDScreenForFrame(NSRect frame) {
 }
 
 -(void)dealloc {
+   // a window released without being closed is still the window server's. Its number is its address, so the
+   // next window made there would take over the old surface, with its size and its frames
+   struct wsRPCWindow gone = {
+       { kWSWindowDestroy, sizeof(struct wsRPCWindow) - sizeof(struct wsRPCBase) },
+       _number, _frame.origin.x, _frame.origin.y,
+       _frame.size.width, _frame.size.height, _styleMask, 0, {'\0'}, _level
+   };
+
+   _windowServerRPC(&gone, sizeof(gone), NULL, NULL);
    [_representedURL release];
    [_colorSpace release];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
