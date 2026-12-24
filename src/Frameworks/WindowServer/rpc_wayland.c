@@ -2499,9 +2499,11 @@ static int queueHoldsRepeat(void) {
     int held = 0;
 
     pthread_mutex_lock(&ws.queueLock);
-    for (unsigned i = ws.queueHead; i != ws.queueTail && !held;
-         i = (i + 1) % (unsigned)(sizeof(ws.queue) / sizeof(ws.queue[0])))
-        held = ws.queue[i].code == keyRepeat.event.code && ws.queue[i].repeat;
+    for (unsigned i = 0; i < ws.queue.count && !held; i++) {
+        const struct mach_event *event = &ws.queue.events[(ws.queue.head + i) % ws.queue.capacity];
+
+        held = event->code == keyRepeat.event.code && event->repeat;
+    }
     pthread_mutex_unlock(&ws.queueLock);
     return held;
 }
