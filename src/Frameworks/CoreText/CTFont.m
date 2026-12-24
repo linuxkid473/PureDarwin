@@ -15,6 +15,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 #include FT_TRUETYPE_TABLES_H
 #include FT_MULTIPLE_MASTERS_H
 #include FT_TRUETYPE_IDS_H
+#include FT_ADVANCES_H
 #include <hb-ot.h>
 
 #pragma mark creation
@@ -683,9 +684,11 @@ double CTFontGetAdvancesForGlyphs(CTFontRef font,CTFontOrientation orientation,c
     pthread_mutex_lock(&face->lock);
     for(CFIndex i=0;i<count;i++){
      CGFloat advance=0;
+     FT_Fixed units;
 
-     if(FT_Load_Glyph(face->ft,glyphs[i],FT_LOAD_NO_SCALE|FT_LOAD_NO_HINTING|FT_LOAD_NO_BITMAP)==0)
-      advance=face->ft->glyph->metrics.horiAdvance*s;
+     // from the metrics tables, loading the glyph ran its whole outline for one number
+     if(FT_Get_Advance(face->ft,glyphs[i],FT_LOAD_NO_SCALE|FT_LOAD_NO_HINTING|FT_LOAD_NO_BITMAP,&units)==0)
+      advance=units*s;
      out[i]=CGSizeMake(advance,0);
     }
     pthread_mutex_unlock(&face->lock);

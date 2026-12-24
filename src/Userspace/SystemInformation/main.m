@@ -52,6 +52,7 @@ static NSFont *font(NSString *name, CGFloat size)
     NSMutableDictionary *_built;
     NSUInteger _current;
     CGFloat _scroll;
+    CGFloat _pending;
     CGFloat _contentHeight;
 }
 - (void)reload;
@@ -216,8 +217,10 @@ static NSFont *font(NSString *name, CGFloat size)
 - (void)drawRect:(NSRect)dirty
 {
     [[NSBezierPath bezierPathWithRoundedRect:[self bounds] xRadius:8 yRadius:8] addClip];
-    [self drawSidebar];
-    [self drawToolbar];
+    if (NSMinX(dirty) <= SIDE_W)
+        [self drawSidebar];
+    if (NSMinY(dirty) <= TB_H)
+        [self drawToolbar];
     [self drawReport];
 }
 
@@ -239,12 +242,55 @@ static NSFont *font(NSString *name, CGFloat size)
         [[self window] performWindowDragWithEvent:event];
 }
 
-- (void)scrollWheel:(NSEvent *)event
+// rounded corners at the bottom must not be carried up with the pixels
+#define CORNER 8
+#define BAR_W 12
+
+// moves what is already drawn and redraws only what the move uncovers
+- (void)scrollTo:(CGFloat)value
+{
+    NSRect area = [self mainRect];
+    CGFloat delta, keep;
+
+    value = round(value);
+    // anything waiting to be drawn belongs to the old position: drawn after the move it would be moved twice
+    if (value != _scroll && [self canDraw])
+        [self displayIfNeeded];
+    delta = _scroll - value;
+    if (delta == 0)
+        return;
+    _scroll = value;
+    keep = NSHeight(area) - CORNER - fabs(delta);
+    if (keep <= 0 || ![self canDraw]) {
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    // one flush, its damage covers what was moved as well as what was drawn
+    [[self window] disableFlushWindow];
+    [self scrollRect:NSMakeRect(NSMinX(area), NSMinY(area) + MAX(-delta, 0), NSWidth(area) - BAR_W, keep) by:NSMakeSize(0, delta)];
+    [self displayRect:NSMakeRect(NSMaxX(area) - BAR_W, NSMinY(area), BAR_W, NSHeight(area))];
+    if (delta > 0)
+        [self displayRect:NSMakeRect(NSMinX(area), NSMinY(area), NSWidth(area), delta)];
+    [self displayRect:NSMakeRect(NSMinX(area), NSMaxY(area) - CORNER - MAX(-delta, 0), NSWidth(area), CORNER + MAX(-delta, 0))];
+    [[self window] enableFlushWindow];
+    [[self window] flushWindow];
+}
+
+- (void)applyScroll
 {
     CGFloat max = MAX(0, _contentHeight - NSHeight([self mainRect]));
+    CGFloat value = MIN(MAX(_scroll + _pending, 0), max);
 
-    _scroll = MIN(MAX(_scroll - [event deltaY] * LINE_SCROLL, 0), max);
-    [self setNeedsDisplay:YES];
+    _pending = 0;
+    [self scrollTo:value];
+}
+
+- (void)scrollWheel:(NSEvent *)event
+{
+    // steps that queue up behind a draw are taken in one move
+    if (_pending == 0)
+        [self performSelector:@selector(applyScroll) withObject:nil afterDelay:0];
+    _pending -= [event deltaY] * LINE_SCROLL;
 }
 
 - (void)keyDown:(NSEvent *)event

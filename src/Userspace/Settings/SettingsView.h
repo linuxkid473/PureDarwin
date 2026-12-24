@@ -14,6 +14,7 @@
     NSMutableString *_search;
     BOOL _searchActive;
     CGFloat _scroll;
+    CGFloat _pending;
     CGFloat _contentHeight;
     NSMutableArray *_hits;
     id _drag;

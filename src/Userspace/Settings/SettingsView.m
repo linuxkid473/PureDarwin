@@ -37,9 +37,26 @@ typedef void (^HitBlock)(NSPoint p, BOOL dragging);
 typedef void (^DrawBlock)(NSRect r);
 
 // a colour that never changes, for previews that show one appearance whatever the current one is
+// one object a value, attrs() knows a colour by which object it is
+static NSColor *shared(NSNumber *key, NSColor *(^make)(void))
+{
+    static NSMutableDictionary *cache;
+    NSColor *c = cache[key];
+
+    if (c != nil)
+        return c;
+    if (cache == nil)
+        cache = [[NSMutableDictionary alloc] init];
+    c = make();
+    cache[key] = c;
+    return c;
+}
+
 static NSColor *fixed(int r, int g, int b)
 {
-    return [NSColor colorWithCalibratedRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
+    return shared(@(r << 16 | g << 8 | b), ^{
+        return [NSColor colorWithCalibratedRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1];
+    });
 }
 
 // the light palette and what each colour turns into in the dark, after the demo's dark rules
@@ -65,10 +82,12 @@ static NSColor *rgb(int r, int g, int b)
         if (palette[i].light != light)
             continue;
         unsigned dark = palette[i].dark;
-        return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
-            unsigned v = [a _isDark] ? dark : light;
-            return fixed(v >> 16, (v >> 8) & 0xff, v & 0xff);
-        }];
+        return shared(@(0x1000000 | light), ^{
+            return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+                unsigned v = [a _isDark] ? dark : light;
+                return fixed(v >> 16, (v >> 8) & 0xff, v & 0xff);
+            }];
+        });
     }
     return fixed(r, g, b);
 }
@@ -100,7 +119,7 @@ static double tBanner, tGlyph, tText, tCard;
 static NSDictionary *attrs(NSString *face, CGFloat size, NSColor *color)
 {
     static NSMutableDictionary *cache;
-    NSString *key = [NSString stringWithFormat:@"%@|%g|%@", face, size, color];
+    NSString *key = [NSString stringWithFormat:@"%@|%g|%p", face, size, color];
     NSDictionary *a = cache[key];
 
     if (a != nil)
@@ -108,6 +127,10 @@ static NSDictionary *attrs(NSString *face, CGFloat size, NSColor *color)
     if (cache == nil)
         cache = [[NSMutableDictionary alloc] init];
     a = @{ NSFontAttributeName: font(face, size), NSForegroundColorAttributeName: color };
+    // the dictionary holds the colour, so its address stays its own; a colour made afresh each draw
+    // must not grow this without end
+    if ([cache count] >= 200)
+        [cache removeAllObjects];
     cache[key] = a;
     return a;
 }
@@ -150,11 +173,11 @@ static void drawFilled(NSImage *img, NSRect r)
 // The bitmap is a whole number of pixels, padded to 16 of them a row and given that row length explicitly, so a
 // drawing path that assumes a padded stride and one that assumes width * 4 read the same rows. A screen width
 // whose row was not a multiple of 64 bytes drew the cache sheared into a parallelogram
-static NSImage *bannerPicture(NSString *path, PDDesktopMode mode, NSColor *color, NSSize screen, NSView *view)
+static NSImage *bannerPicture(NSString *path, PDDesktopMode mode, NSColor *color, NSString *colorName, NSSize screen, NSView *view)
 {
     static NSImage *ready;
     static NSString *readyKey, *buildingKey;
-    NSString *key = [NSString stringWithFormat:@"%@|%d|%@|%gx%g", path, (int)mode, color, screen.width, screen.height];
+    NSString *key = [NSString stringWithFormat:@"%@|%d|%@|%gx%g", path, (int)mode, colorName, screen.width, screen.height];
 
     if (ready != nil && [readyKey isEqualToString:key])
         return ready;
@@ -780,7 +803,21 @@ static void drawCapsule(NSRect b, BOOL primary)
 // the wallpaper behind the banner is pinned to the screen, so it lines up with the desktop around the window
 - (void)drawBanner:(NSRect)r
 {
-    NSString *path = PDDesktopPicturePath(PDPref(PDDockDomain, @"DesktopPicture"));
+    // reading a preference parses its file again, a scroll redraws this many times a second
+    static NSString *picturePref, *modePref, *colorPref;
+    static BOOL read;
+
+    if (!read || NSHeight(_dirty) >= NSHeight([self bounds])) {
+        read = YES;
+        [picturePref release];
+        [modePref release];
+        [colorPref release];
+        picturePref = [PDPref(PDDockDomain, @"DesktopPicture") retain];
+        modePref = [PDPref(PDDockDomain, @"DesktopPictureMode") retain];
+        colorPref = [PDPref(PDDockDomain, @"DesktopColor") retain];
+    }
+
+    NSString *path = PDDesktopPicturePath(picturePref);
     NSRect screen = [[NSScreen mainScreen] frame], win = [[self window] frame];
     NSRect pinned = NSMakeRect(NSMinX(screen) - NSMinX(win), NSMaxY(win) - NSMaxY(screen), NSWidth(screen), NSHeight(screen));
     NSDictionary *white = attrs(@"Inter-Regular", 12, [NSColor colorWithCalibratedWhite:1 alpha:0.92]);
@@ -790,11 +827,11 @@ static void drawCapsule(NSRect b, BOOL primary)
 
     [NSGraphicsContext saveGraphicsState];
     [NSBezierPath clipRect:r];
-    [PDDesktopColorNamed(PDPref(PDDockDomain, @"DesktopColor")) setFill];
+    [PDDesktopColorNamed(colorPref) setFill];
     NSRectFill(r);
     // the picture is decoded and scaled off the main thread, until then the banner shows its tint alone
-    NSImage *picture = path != nil ? bannerPicture(path, PDDesktopModeNamed(PDPref(PDDockDomain, @"DesktopPictureMode")),
-                                                 PDDesktopColorNamed(PDPref(PDDockDomain, @"DesktopColor")), screen.size, self) : nil;
+    NSImage *picture = path != nil ? bannerPicture(path, PDDesktopModeNamed(modePref), PDDesktopColorNamed(colorPref), colorPref,
+                                                 screen.size, self) : nil;
 
     if (picture != nil)
         drawPinned(picture, pinned, r);
@@ -835,7 +872,7 @@ static void drawCapsule(NSRect b, BOOL primary)
     BOOL any = NO;
 
     if ([filter length] == 0) {
-        { TSTART; [self drawBanner:NSMakeRect(0, y, NSWidth([self bounds]), BANNER_H)]; TEND(tBanner); }
+        if (NSIntersectsRect(NSMakeRect(0, y, NSWidth([self bounds]), BANNER_H), _dirty)) { TSTART; [self drawBanner:NSMakeRect(0, y, NSWidth([self bounds]), BANNER_H)]; TEND(tBanner); }
         y += BANNER_H;
         // a move only invalidates the banner, the tiles below are already on screen
         if (NSMaxY(_dirty) <= y)
@@ -863,6 +900,7 @@ static void drawCapsule(NSRect b, BOOL primary)
             NSDictionary *small = attrs(@"Inter-Regular", 11, rgb(0x8a, 0x8a, 0x8a));
             CGFloat tx = NSMinX(r) + 12 + 30 + 10;
 
+            if (NSIntersectsRect(NSInsetRect(r, -2, -2), _dirty)) {
             { TSTART;
             [(darkNow() ? [NSColor colorWithCalibratedWhite:1 alpha:0.06] : rgba(80, 50, 30, 0.1)) setFill];
             [[NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(NSInsetRect(r, -1, -1), 0, 0.5) xRadius:CARD_R + 1 yRadius:CARD_R + 1] fill];
@@ -874,6 +912,7 @@ static void drawCapsule(NSRect b, BOOL primary)
             [fitted(t[1], bold, NSMaxX(r) - 10 - tx) drawAtPoint:NSMakePoint(tx, NSMidY(r) - 16) withAttributes:bold];
             [fitted(t[2], small, NSMaxX(r) - 10 - tx) drawAtPoint:NSMakePoint(tx, NSMidY(r) + 1) withAttributes:small];
             TEND(tText); }
+            }
             [self hit:r block:^(NSPoint p, BOOL dragging) {
                 if (dragging)
                     return;
@@ -2860,7 +2899,8 @@ static double pointerSpeedHeld = 0;
         }];
     }
     [NSGraphicsContext restoreGraphicsState];
-    [self drawToolbar];
+    if (NSMinY(dirty) <= TB_H)
+        [self drawToolbar];
     if (trace)
         NSLog(@"Settings: draw %@ %.1f ms (banner %.1f cards %.1f glyphs %.1f text %.1f)", _pane, -[started timeIntervalSinceNow] * 1000,
               tBanner, tCard, tGlyph, tText);
@@ -2913,12 +2953,67 @@ static double pointerSpeedHeld = 0;
         drag([self convertPoint:[event locationInWindow] fromView:nil], NO);
 }
 
-- (void)scrollWheel:(NSEvent *)event
+- (void)settleBanner
+{
+    if ([_pane isEqualToString:@"home"] && [_search length] == 0 && _scroll < BANNER_H)
+        [self setNeedsDisplayInRect:NSMakeRect(0, TB_H + 1, NSWidth([self bounds]), BANNER_H - _scroll)];
+}
+
+// rounded corners at the bottom must not be carried up with the pixels
+#define CORNER 8
+#define BAR_W 12
+
+// moves what is already drawn and redraws only what the move uncovers
+- (void)scrollTo:(CGFloat)value
+{
+    NSRect area = NSMakeRect(0, TB_H + 1, NSWidth([self bounds]), NSHeight([self bounds]) - TB_H - 1);
+    CGFloat delta, keep;
+
+    value = round(value);
+    // anything waiting to be drawn belongs to the old position: drawn after the move it would be moved twice
+    if (value != _scroll && [self canDraw])
+        [self displayIfNeeded];
+    delta = _scroll - value;
+    if (delta == 0)
+        return;
+    _scroll = value;
+    keep = NSHeight(area) - CORNER - fabs(delta);
+    if (keep <= 0 || ![self canDraw]) {
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    // one flush, its damage covers what was moved as well as what was drawn
+    [[self window] disableFlushWindow];
+    [self scrollRect:NSMakeRect(NSMinX(area), NSMinY(area) + MAX(-delta, 0), NSWidth(area) - BAR_W, keep) by:NSMakeSize(0, delta)];
+    [self displayRect:NSMakeRect(NSMaxX(area) - BAR_W, NSMinY(area), BAR_W, NSHeight(area))];
+    if (delta > 0)
+        [self displayRect:NSMakeRect(NSMinX(area), NSMinY(area), NSWidth(area), delta)];
+    [self displayRect:NSMakeRect(NSMinX(area), NSMaxY(area) - CORNER - MAX(-delta, 0), NSWidth(area), CORNER + MAX(-delta, 0))];
+    [[self window] enableFlushWindow];
+    [[self window] flushWindow];
+    // the banner's picture is pinned to the screen: it travels with the pane while that moves and is put
+    // back once it stops, drawing it on every step cost more than everything else together
+    if ([_pane isEqualToString:@"home"] && value < BANNER_H + fabs(delta)) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleBanner) object:nil];
+        [self performSelector:@selector(settleBanner) withObject:nil afterDelay:0.15];
+    }
+}
+
+- (void)applyScroll
 {
     CGFloat max = MAX(0, _contentHeight - (NSHeight([self bounds]) - TB_H - 1));
+    CGFloat value = MIN(MAX(_scroll + _pending, 0), max);
 
-    _scroll = MIN(MAX(_scroll - [event deltaY] * LINE_SCROLL, 0), max);
-    [self setNeedsDisplay:YES];
+    _pending = 0;
+    [self scrollTo:value];
+}
+
+- (void)scrollWheel:(NSEvent *)event
+{
+    // steps that queue up behind a draw are taken in one move
+    if (_pending == 0)
+        [self performSelector:@selector(applyScroll) withObject:nil afterDelay:0];
+    _pending -= [event deltaY] * LINE_SCROLL;
 }
 
 - (void)keyDown:(NSEvent *)event

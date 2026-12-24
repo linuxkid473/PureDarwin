@@ -477,7 +477,25 @@ static NSLock *_cacheLock=nil;
     return nil;
 
         // Name can be PS name or a display name - internally we want a PS name - that's what Cocoa is doing
-        name = [O2Font postscriptNameForFontName:name];
+        // each answer is a fontconfig search, views ask for the same few fonts on every draw
+        {
+            static NSMutableDictionary *postscriptNames;
+            NSString *known;
+
+            @synchronized([NSFont class]) {
+                if(postscriptNames==nil)
+                    postscriptNames=[NSMutableDictionary new];
+                known=[[[postscriptNames objectForKey:name] retain] autorelease];
+            }
+            if(known==nil) {
+                known=[O2Font postscriptNameForFontName:name];
+                @synchronized([NSFont class]) {
+                    if(known!=nil)
+                        [postscriptNames setObject:known forKey:name];
+                }
+            }
+            name=known;
+        }
 
    result=[self cachedFontWithName:name size:size];
 

@@ -96,10 +96,16 @@ static unsigned KTClass(KTTable t, size_t at, unsigned glyph) {
    if (format == 2) {
       unsigned count = KTU16(t, at + 2);
 
-      for (unsigned i = 0; i < count; i++) {
-         size_t r = at + 4 + i * 6;
+      // the ranges are sorted by glyph, every pair of every string is looked up here
+      for (unsigned lo = 0, hi = count; lo < hi;) {
+         unsigned mid = (lo + hi) / 2;
+         size_t r = at + 4 + mid * 6;
 
-         if (glyph >= KTU16(t, r) && glyph <= KTU16(t, r + 2))
+         if (glyph < KTU16(t, r))
+            hi = mid;
+         else if (glyph > KTU16(t, r + 2))
+            lo = mid + 1;
+         else
             return KTU16(t, r + 4);
       }
    }
