@@ -115,6 +115,9 @@ private:
 	              uint16_t len, uint16_t *actual, uint32_t timeoutMs, uint8_t *nextPid);
 	int  splitTransact(PDDwcDevice *d, uint8_t ep, uint16_t mps, bool in, uint8_t type, uint8_t pid, uint32_t dmaOff,
 	                   uint16_t len, uint16_t *actual, uint32_t timeoutMs, uint8_t *nextPid);
+	bool waitMicroframe(uint32_t uf);
+	int  splitInterrupt(PDDwcDevice *d, uint8_t ep, uint16_t mps, uint8_t pid, uint32_t dmaOff, uint16_t len,
+	                    uint16_t *actual, uint8_t *nextPid);
 	int  oneRun(unsigned ch, uint32_t hcchar, uint32_t hcsplt, uint32_t hctsiz, uint32_t dmaOff, uint32_t timeoutMs,
 	            uint32_t *hcintOut, uint32_t *hctsizOut);
 
@@ -170,6 +173,7 @@ private:
 	uint8_t                 fStatusCount;
 	uint32_t                fLastHcint;
 	uint32_t                fTimeouts;
+	uint32_t                fSplitLost;       // interrupt split transfers whose answer was missed
 	uint64_t                fNextStatusMs;
 };
 

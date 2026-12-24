@@ -160,6 +160,7 @@ PDDwcOtg::threadMain(void)
 	fLastHcint = 0;
 	fTimeouts = 0;
 	fPipeErrors = 0;
+	fSplitLost = 0;
 	bzero(&fNet, sizeof(fNet));
 
 	if (!powerOnUsb())
@@ -519,6 +520,77 @@ PDDwcOtg::transact(PDDwcDevice *d, uint8_t ep, uint16_t mps, bool in, uint8_t ty
 	return res;
 }
 
+// Spins until the current microframe is uf (0-7 of its frame), at most 2 ms.
+bool
+PDDwcOtg::waitMicroframe(uint32_t uf)
+{
+	for (unsigned i = 0; i < 1000; i++) {
+		if ((rd(DOTG_HFNUM) & 7) == uf)
+			return true;
+		IODelay(2);
+	}
+	return false;
+}
+
+// An interrupt IN from a low- or full-speed device behind the hub, one packet. The transfer is periodic: the hub's
+// transaction translator runs it in the microframes after the start-split and holds the answer only briefly, after
+// which the report is gone, though the device saw it accepted (USB 2.0 section 11.18). So the start-split goes out in
+// microframe 0 and the complete-splits in 2, 3 and 4, with interrupts off so nothing comes in between (under 1 ms).
+// Keys went missing when the second half was sent after a fixed delay with the first half's frame parity.
+int
+PDDwcOtg::splitInterrupt(PDDwcDevice *d, uint8_t ep, uint16_t mps, uint8_t pid, uint32_t dmaOff, uint16_t len,
+    uint16_t *actual, uint8_t *nextPid)
+{
+	const unsigned ch = 1;
+	const uint32_t hcchar = (mps & HCCHAR_MPS_MASK) | ((uint32_t)ep << HCCHAR_EPNUM_SHIFT) | HCCHAR_EPDIR_IN |
+	    (d->speed == kPDSpeedLow ? HCCHAR_LSPDDEV : 0) | ((uint32_t)kTypeInterrupt << HCCHAR_EPTYPE_SHIFT) |
+	    (1U << HCCHAR_MC_SHIFT) | ((uint32_t)d->addr << HCCHAR_DEVADDR_SHIFT);
+	const uint32_t split = HCSPLT_SPLTENA | ((uint32_t)d->hubAddr << HCSPLT_HUBADDR_SHIFT) |
+	    ((uint32_t)d->hubPort << HCSPLT_PRTADDR_SHIFT) | (HCSPLT_XACTPOS_ALL << HCSPLT_XACTPOS_SHIFT);
+	const uint32_t hctsiz = ((uint32_t)pid << HCTSIZ_PID_SHIFT) | (1U << HCTSIZ_PKTCNT_SHIFT) | mps;
+	int res = kResError;
+	uint32_t h = 0, ts = 0;
+	uint64_t daif;
+
+	if (actual)
+		*actual = 0;
+	// get close with interrupts on, then a transaction programmed in microframe 7 runs in microframe 0
+	if (!waitMicroframe(6))
+		return kResError;
+	__asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif));
+	if (waitMicroframe(7) && oneRun(ch, hcchar, split, hctsiz, dmaOff, 2, &h, &ts) == kResOk) {
+		if (h & HCINT_NAK) {
+			res = kResNak;
+		} else if (h & HCINT_ACK) {
+			res = kResNyet;
+			for (uint32_t uf = 2; uf <= 4 && res == kResNyet; uf++) {
+				// programmed in the microframe before the one it runs in, whose parity it names
+				if (!waitMicroframe(uf - 1) ||
+				    oneRun(ch, hcchar | ((uf & 1) ? HCCHAR_ODDFRM : 0), split | HCSPLT_COMPSPLT, hctsiz, dmaOff, 2,
+				    &h, &ts) != kResOk)
+					break;
+				res = (h & HCINT_NYET) ? (int)kResNyet : classify(h);
+			}
+		}
+	}
+	__asm__ volatile("msr daif, %0" : : "r"(daif));
+
+	if (res == kResNyet) {
+		// the report never arrived: counted, so that a keyboard that skips can be told from one that sends nothing
+		if (fSplitLost++ < 8 || !(fSplitLost % 256))
+			PD_LOG("device %u ep %u: %u interrupt transfers missed the hub's answer\n", d->addr, ep, fSplitLost);
+		return kResNak;
+	}
+	if (res == kResOk) {
+		uint16_t n = (uint16_t)(mps - (ts & HCTSIZ_XFERSIZE_MASK));
+		if (actual)
+			*actual = n < len ? n : len;
+		if (nextPid)
+			*nextPid = (uint8_t)((ts & HCTSIZ_PID_MASK) >> HCTSIZ_PID_SHIFT);
+	}
+	return res;
+}
+
 // A low- or full-speed device behind a high-speed hub is reached through the hub's transaction translator: a start-split
 // token carries the request to the hub, a complete-split token later collects the device's answer (USB 2.0 section 8.4.2).
 // The core does not run the second half by itself in DMA mode, so it is driven from here, one packet at a time.
@@ -528,7 +600,10 @@ int
 PDDwcOtg::splitTransact(PDDwcDevice *d, uint8_t ep, uint16_t mps, bool in, uint8_t type, uint8_t pid,
     uint32_t dmaOff, uint16_t len, uint16_t *actual, uint32_t timeoutMs, uint8_t *nextPid)
 {
-	const unsigned ch = (type == kTypeInterrupt) ? 1 : 0;
+	if (type == kTypeInterrupt)
+		return splitInterrupt(d, ep, mps, pid, dmaOff, len, actual, nextPid);
+
+	const unsigned ch = 0;
 	uint16_t done = 0;
 	uint8_t curPid = pid;
 	uint32_t hcchar = (mps & HCCHAR_MPS_MASK) | ((uint32_t)ep << HCCHAR_EPNUM_SHIFT) |
@@ -551,8 +626,6 @@ PDDwcOtg::splitTransact(PDDwcDevice *d, uint8_t ep, uint16_t mps, bool in, uint8
 				return kResTimeout;
 			uint32_t h = 0, ts = 0;
 			uint32_t hc = hcchar;
-			if (type == kTypeInterrupt && !(rd(DOTG_HFNUM) & 1))
-				hc |= HCCHAR_ODDFRM;
 			uint32_t hctsiz = ((uint32_t)curPid << HCTSIZ_PID_SHIFT) | (1U << HCTSIZ_PKTCNT_SHIFT) | xfer;
 
 			// start-split: the hub accepts the transaction (ACK) or is busy (NAK) or the exchange failed
