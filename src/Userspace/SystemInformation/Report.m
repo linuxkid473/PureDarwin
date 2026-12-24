@@ -259,6 +259,18 @@ static NSArray *overview(void)
     struct utsname u;
 
     uname(&u);
+    // a board booted by xnu-loader is a virtual machine to the kernel, its own tree says which it is
+    io_registry_entry_t tree = IORegistryEntryFromPath(MACH_PORT_NULL, "IODeviceTree:/");
+    if (tree != IO_OBJECT_NULL) {
+        NSString *board = stringProperty(tree, "pd,board-model");
+
+        if ([board length] > 0) {
+            [rows addObject:@[ NSLocalizedString(@"Model Name", @""), board ]];
+            // the first of the compatible strings is the board's own
+            model = stringProperty(tree, "pd,board-compatible") ?: model;
+        }
+        IOObjectRelease(tree);
+    }
     [rows addObject:@[ NSLocalizedString(@"Model Identifier", @""), model ?: NSLocalizedString(@"Unknown", @"") ]];
     [rows addObject:@[ NSLocalizedString(@"Processor Name", @""), cpu ?: [NSString stringWithUTF8String:u.machine] ]];
     [rows addObject:@[ NSLocalizedString(@"Architecture", @""), [NSString stringWithUTF8String:u.machine] ]];
@@ -299,7 +311,18 @@ static NSArray *overview(void)
 
 static NSArray *graphics(void)
 {
-    return eachService("IOPCIDevice", ^NSDictionary *(io_service_t d) {
+    // the Raspberry Pi's GPU is no PCI device, its driver says it is there
+    NSArray *board = eachService("PDDRMvc4", ^NSDictionary *(io_service_t d) {
+        return group(@"Broadcom VideoCore IV", @[
+            @[ NSLocalizedString(@"Chipset Model", @""), @"Broadcom VideoCore IV" ],
+            @[ NSLocalizedString(@"Type", @""), @"GPU" ],
+            @[ NSLocalizedString(@"Bus", @""), NSLocalizedString(@"Built-In", @"") ],
+            @[ NSLocalizedString(@"Vendor", @""), @"Broadcom" ],
+            @[ NSLocalizedString(@"Driver", @""), @"PDDRMvc4" ],
+        ]);
+    });
+
+    return [board arrayByAddingObjectsFromArray:eachService("IOPCIDevice", ^NSDictionary *(io_service_t d) {
         uint32_t cls = wordProperty(d, "class-code");
         NSString *model = stringProperty(d, "model");
 
@@ -312,12 +335,11 @@ static NSArray *graphics(void)
             @[ NSLocalizedString(@"Vendor", @""), vendorText(wordProperty(d, "vendor-id") & 0xffff) ],
             @[ NSLocalizedString(@"Device ID", @""), hex(wordProperty(d, "device-id") & 0xffff, 4) ],
             @[ NSLocalizedString(@"Revision ID", @""), hex(wordProperty(d, "revision-id") & 0xff, 4) ],
+            @[ NSLocalizedString(@"Revision ID", @""), hex(wordProperty(d, "revision-id") & 0xff, 4) ],
             @[ NSLocalizedString(@"Driver", @""), driverFor(d) ],
         ]);
-    });
-}
-
-static NSArray *memoryInfo(void)
+    })];
+}static NSArray *memoryInfo(void)
 {
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
