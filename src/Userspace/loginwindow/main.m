@@ -127,6 +127,8 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     NSInteger _tries;
     NSDate *_lockedUntil;
     NSImage *_wall;
+    // the wall and its tint at the screen's size, scaled once and copied from then on
+    NSImage *_ground;
     NSColor *_accent;
     BOOL _clock24;
     CGFloat _shake, _fade, _spin;
@@ -136,8 +138,10 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     id _target;
     SEL _action;
     NSString *_placeholder;
+    NSRect _redrawing;
 }
 - (void)loadLook;
+- (void)dropGround;
 - (void)drawWallInRect:(NSRect)b;
 - (Person *)person;
 - (void)reset;
@@ -178,12 +182,45 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
 
         [_wall release];
         _wall = [[self frosted:picture] retain];
+        [self dropGround];
         [_accent release];
         _accent = [LWAccentColor(personPref(p, @".GlobalPreferences", @"AppleAccentColor")) retain];
         _dark = personPref(p, @".GlobalPreferences", @"AppleInterfaceStyle") != nil;
         _clock24 = [personPref(p, @"org.puredarwin.MenuBar", @"Clock24") boolValue];
         [self setNeedsDisplay:YES];
     }
+}
+
+- (void)dropGround
+{
+    [_ground release];
+    _ground = nil;
+}
+
+// the password field and the line under it
+- (void)redrawEntry
+{
+    if (NSIsEmptyRect(_fieldRect))
+        [self setNeedsDisplay:YES];
+    else
+        [self setNeedsDisplayInRect:NSMakeRect(NSMidX([self bounds]) - 320, NSMinY(_fieldRect) - 8, 640, NSHeight(_fieldRect) + 48)];
+}
+
+// face, name, field and hint, all of which a shake moves
+- (void)redrawPerson
+{
+    if (NSIsEmptyRect(_fieldRect))
+        [self setNeedsDisplay:YES];
+    else
+        [self setNeedsDisplayInRect:NSMakeRect(NSMidX([self bounds]) - 320, NSMinY(_fieldRect) - 145, 640, NSHeight(_fieldRect) + 185)];
+}
+
+- (NSRect)clockRect
+{
+    NSRect b = [self bounds];
+    CGFloat size = MIN(104, MAX(64, NSWidth(b) * 0.11)), top = floor(NSHeight(b) * (NSHeight(b) <= 560 ? .04 : .09));
+
+    return NSMakeRect(0, top - 16, NSWidth(b), size * 1.4 + 56);
 }
 
 - (void)reset
@@ -202,7 +239,7 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     [_hint release];
     _hint = [hint copy];
     _hintBad = bad;
-    [self setNeedsDisplay:YES];
+    [self redrawEntry];
 }
 
 // the shake, the spinner and the fade all run off one timer
@@ -241,7 +278,12 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
             running = YES;
         }
     }
-    [self setNeedsDisplay:YES];
+    if (_fadeStart != nil)
+        [self setNeedsDisplay:YES];
+    else if (_shakeStart != nil || _shake != 0)
+        [self redrawPerson];
+    else
+        [self redrawEntry];
     if (!running) {
         [_animation invalidate];
         _animation = nil;
@@ -263,7 +305,7 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
 
 - (void)tick:(NSTimer *)timer
 {
-    [self setNeedsDisplay:YES];
+    [self setNeedsDisplayInRect:[self clockRect]];
 }
 
 - (void)viewDidMoveToWindow
@@ -285,9 +327,35 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     LWGlass(path, _dark);
 }
 
-- (void)drawWall
+- (void)drawWall:(NSRect)dirty
 {
-    [self drawWallInRect:[self bounds]];
+    NSRect b = [self bounds];
+    NSInteger w = (NSInteger)NSWidth(b), h = (NSInteger)NSHeight(b), padded = (w + 15) & ~(NSInteger)15;
+
+    if (_ground != nil && ([_ground size].width != padded || [_ground size].height != h))
+        [self dropGround];
+    if (_ground == nil && w > 0 && h > 0) {
+        NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(int)padded pixelsHigh:(int)h
+                                                                      bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                                                                     colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:(int)(padded * 4)
+                                                                       bitsPerPixel:32] autorelease];
+
+        if (rep != nil) {
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+            [self drawWallInRect:NSMakeRect(0, 0, w, h)];
+            [NSGraphicsContext restoreGraphicsState];
+            _ground = [[NSImage alloc] initWithSize:NSMakeSize(padded, h)];
+            [_ground addRepresentation:rep];
+        }
+    }
+    if (_ground == nil) {
+        [self drawWallInRect:b];
+        return;
+    }
+    dirty = NSIntersectionRect(NSIntegralRect(dirty), b);
+    [_ground drawInRect:dirty fromRect:NSMakeRect(NSMinX(dirty), h - NSMaxY(dirty), NSWidth(dirty), NSHeight(dirty))
+              operation:NSCompositeCopy fraction:1 respectFlipped:YES hints:nil];
 }
 
 - (void)drawWallInRect:(NSRect)b
@@ -297,8 +365,9 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     NSRectFill(b);
     if (_wall != nil) {
         [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
+        // over the fill, not in place of it: the blur is not quite solid and the console showed through
         // drawn past the edges like the demo's inset:-40px, so the soft edge never shows
-        [_wall drawInRect:NSInsetRect(b, -20, -20) fromRect:NSZeroRect operation:NSCompositeCopy fraction:1 respectFlipped:YES hints:nil];
+        [_wall drawInRect:NSInsetRect(b, -20, -20) fromRect:NSZeroRect operation:NSCompositeSourceOver fraction:1 respectFlipped:YES hints:nil];
     }
     [(_dark ? LWRGBA(10, 6, 8, .42) : LWRGBA(40, 18, 12, .12)) setFill];
     NSRectFillUsingOperation(b, NSCompositeSourceOver);
@@ -429,7 +498,8 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
         [self drawCentered:NSLocalizedString(@"No accounts yet", @"") at:top + 40 attributes:nameAttrs];
         return;
     }
-    [self drawFace:p in:face alpha:alpha];
+    if (NSIntersectsRect(face, _redrawing))
+        [self drawFace:p in:face alpha:alpha];
 
     name = p->realName;
     ns = [name sizeWithAttributes:nameAttrs];
@@ -538,12 +608,20 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
 
 - (void)drawRect:(NSRect)dirty
 {
-    [self drawWall];
-    [self drawStatus];
-    [self drawClock];
+    NSRect b = [self bounds];
+
+    // a key redraws the field alone, the rest of the screen stays as it is
+    _redrawing = dirty;
+    [self drawWall:dirty];
+    if (NSIntersectsRect(dirty, NSMakeRect(NSMaxX(b) - 120, 0, 120, 40)))
+        [self drawStatus];
+    if (NSIntersectsRect(dirty, [self clockRect]))
+        [self drawClock];
     [self drawPerson];
-    [self drawPower];
-    [self drawHost];
+    if (NSMaxY(dirty) > NSHeight(b) * .95 - 70)
+        [self drawPower];
+    if (NSMaxY(dirty) > NSHeight(b) - 40)
+        [self drawHost];
 }
 
 - (Hit)hitAt:(NSPoint)p
@@ -615,7 +693,7 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     }
     if (!_hintBad || _lockedUntil == nil)
         [self say:nil bad:NO];
-    [self setNeedsDisplay:YES];
+    [self redrawEntry];
 }
 
 @end
@@ -982,6 +1060,8 @@ static int signalSession(uid_t uid, pid_t sid, const char *mark, int sig)
 - (void)finishLogin:(Person *)p
 {
     [_window orderOut:nil];
+    // eight megabytes a session has no use for, built again if the screen comes back
+    [_view dropGround];
     [self showBackdrops:NO];
     [_view->_fadeStart release];
     _view->_fadeStart = nil;
