@@ -14,7 +14,7 @@ let
     coreServicesBuild coreaudiodBuild coregraphicsArm64Build coretextArm64Build corevideoBuild curlArm64Build
     darwinCrossToolchain dbusArm64Build dilloArm64Build diskArbitrationArm64Build diskArbitrationBuild disksBuild
     dmenuArm64Build dockBuild dockMsmArm64Build drmMsmArm64Build drmNouveauArm64Build drmPanfrostArm64Build
-    drmVc4Arm64Build vc4GlArm64Bundle pi3MediaArm64Packages
+    drmVc4Arm64Build mesaVc4Arm64Build vc4GlArm64Bundle pi3MediaArm64Packages
     dsymutilBuild dtbSc8280xpX13s dtbTegra210P2371_2180 dxvkBuild elfaotBuild elfaotDarwinBuild elftransBuild
     elftransStageBuild exoArm64 exoBuild expatArm64Build fastfetchArm64Build fastfetchNoGLArm64Build fexWow64Build
     fileArm64Build finderBuild finderMsmArm64Build flexArm64Build fltkArm64Build fontconfigArm64Build footArm64Build

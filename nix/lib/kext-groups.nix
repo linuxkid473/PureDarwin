@@ -48,6 +48,8 @@
   PDArmPCI = "Platform";
   PDArmPlatformExpert = "Platform";
   PDAuxHello = "Core";
+  PDBcm2835SD = "Storage";
+  PDBcm2835VCHIQ = "Platform";
   PDControlVault = "Input";
   PDDesignWareI2C = "Bus";
   PDDiskImages2 = "Filesystems";
@@ -60,7 +62,9 @@
   PDDRMnvidia = "Graphics";
   PDDRMpanfrost = "Graphics";
   PDDRMradeon = "Graphics";
+  PDDRMvc4 = "Graphics";
   PDDRMvirtio = "Graphics";
+  PDDwcOtg = "USB";
   PDE1000 = "Network";
   PDEcamPCI = "Platform";
   PDEventFD = "Core";
