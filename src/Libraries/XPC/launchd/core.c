@@ -210,6 +210,8 @@ struct machservice {
 		upfront:1,
 		event_channel:1,
 		recv_race_hack :1,
+		// a bootstrap_register service keeps the per-user launchd alive, and only these took a reference
+		holds_ref:1,
 		/* Don't let the size of this field to get too small. It has to be large
 		 * enough to represent the reasonable range of special port numbers.
 		 */
@@ -6465,6 +6467,7 @@ machservice_new(job_t j, const char *name, mach_port_t *serviceport, bool pid_lo
 		ms->port = *serviceport;
 		ms->isActive = true;
 		/* keep per-user launchd alive while a process holds a bootstrap_register service */
+		ms->holds_ref = true;
 		runtime_add_ref();
 	}
 
@@ -7394,7 +7397,10 @@ machservice_delete(job_t j, struct machservice *ms, bool port_died)
 	if (ms->recv && job_assumes(j, !machservice_active(ms))) {
 		job_log(j, LOG_DEBUG, "Closing receive right for %s", ms->name);
 		(void)job_assumes_zero(j, launchd_mport_close_recv(ms->port));
-	} else if (!ms->recv) {
+	}
+	// only the reference machservice_new took, a service bootstrap_create_service made has recv cleared without one
+	if (ms->holds_ref) {
+		ms->holds_ref = false;
 		runtime_del_ref();
 	}
 

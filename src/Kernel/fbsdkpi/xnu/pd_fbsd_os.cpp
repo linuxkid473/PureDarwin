@@ -33,6 +33,9 @@
 
 extern "C" {
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+#if defined(__x86_64__)
+extern uint64_t pmap_find_pa(pmap_t pmap, addr64_t va);
+#endif
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 extern boolean_t ml_get_interrupts_enabled(void);
 }
@@ -310,8 +313,14 @@ pdos_dma_sync_phys(uint64_t phys, size_t len)
 uint64_t
 pdos_vtophys(const void *va)
 {
+#if defined(__x86_64__)
+	// the whole address, an ioremap of a BAR past 16 TiB has no 32-bit page number
+	uint64_t pa = pmap_find_pa(kernel_pmap, (addr64_t)(uintptr_t)va);
+	return (pa & ~(uint64_t)PAGE_MASK) | ((uintptr_t)va & PAGE_MASK);
+#else
 	uint64_t page = (uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)va);
 	return (page << PAGE_SHIFT) | ((uintptr_t)va & PAGE_MASK);
+#endif
 }
 
 // BARs of the attached devices, each mapped whole once through IOPCIFamily, so
@@ -1627,7 +1636,8 @@ pdos_dt_find_compatible(const char *compat)
 	return found;
 }
 
-// phandles were converted to native u32 cells when the loader imported the tree
+// phandles were converted to native u32 cells when the loader imported the tree. Walked again when
+// the registry changed underneath, as another driver matching at boot does
 void *
 pdos_dt_find_phandle(uint32_t phandle)
 {
@@ -1635,16 +1645,20 @@ pdos_dt_find_phandle(uint32_t phandle)
 	IORegistryEntry *found = NULL;
 	if (root == NULL)
 		return NULL;
-	IORegistryIterator *it = IORegistryIterator::iterateOver(root, gIODTPlane, kIORegistryIterateRecursively);
-	while (it != NULL && found == NULL) {
-		IORegistryEntry *e = it->getNextObject();
-		if (e == NULL)
+	for (int tries = 0; tries < 16 && found == NULL; tries++) {
+		IORegistryIterator *it = IORegistryIterator::iterateOver(root, gIODTPlane, kIORegistryIterateRecursively);
+		IORegistryEntry *e;
+
+		while (it != NULL && found == NULL && (e = it->getNextObject()) != NULL) {
+			OSData *d = OSDynamicCast(OSData, e->getProperty("phandle"));
+			if (d != NULL && d->getLength() == 4 && *(const uint32_t *)d->getBytesNoCopy() == phandle)
+				found = e;
+		}
+		bool valid = it != NULL && it->isValid();
+		OSSafeReleaseNULL(it);
+		if (valid)
 			break;
-		OSData *d = OSDynamicCast(OSData, e->getProperty("phandle"));
-		if (d != NULL && d->getLength() == 4 && *(const uint32_t *)d->getBytesNoCopy() == phandle)
-			found = e;
 	}
-	OSSafeReleaseNULL(it);
 	root->release();
 	return found;
 }

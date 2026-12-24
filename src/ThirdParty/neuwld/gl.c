@@ -925,14 +925,35 @@ static uint32_t capabilities(struct wld_renderer *base, struct buffer *buffer)
 	return WLD_CAPABILITY_READ;
 }
 
+static void free_target(struct gl_renderer *r, struct gl_target *t)
+{
+	if (r->target==t) r->target=NULL;
+	glDeleteFramebuffers(1,&t->fbo); glDeleteTextures(1,&t->texture);
+	wld_buffer_unreference(t->buffer);
+	t->buffer=NULL; t->fbo=t->texture=0;
+}
+
+// a target whose buffer only the renderer still holds belongs to a surface that is gone, as after a mode
+// switch, so its slot, texture and buffer are freed
+static void drop_orphaned_targets(struct gl_renderer *r)
+{
+	for (unsigned i=0;i<ARRAY_LENGTH(r->targets);i++) {
+		struct gl_target *t=&r->targets[i];
+		if (t->buffer && ((struct buffer *)t->buffer)->ref==1) free_target(r,t);
+	}
+}
+
 static bool set_target(struct wld_renderer *base, struct buffer *buffer)
 {
 	struct gl_renderer *r=gl_renderer(base);
 	if (!make_current(r)) return false;
 	if (!buffer) { r->target=NULL; return true; }
+	drop_orphaned_targets(r);
+	// freed slots leave holes, so a buffer already in a later slot has to be found before an empty one is taken
+	for (unsigned i=0;i<ARRAY_LENGTH(r->targets);i++)
+		if (r->targets[i].buffer == &buffer->base) { r->target=&r->targets[i]; return true; }
 	for (unsigned i=0;i<ARRAY_LENGTH(r->targets);i++) {
 		struct gl_target *t=&r->targets[i];
-		if (t->buffer == &buffer->base) { r->target=t; return true; }
 		if (t->buffer) continue;
 		t->buffer=&buffer->base;
 		wld_buffer_reference(t->buffer);
@@ -945,12 +966,17 @@ static bool set_target(struct wld_renderer *base, struct buffer *buffer)
 		glGenFramebuffers(1,&t->fbo);
 		glBindFramebuffer(GL_FRAMEBUFFER,t->fbo);
 		glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t->texture,0);
-		if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return false;
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
+			free_target(r,t);
+			r->target=NULL;
+			return false;
+		}
 		glViewport(0,0,buffer->base.width,buffer->base.height);
 		glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
 		r->target=t;
 		return true;
 	}
+	r->target=NULL;
 	return false;
 }
 
@@ -1228,12 +1254,13 @@ static bool bind_mask(struct gl_renderer *r, pixman_image_t *mask, unsigned gene
 
 // a window's rounded corners, its buffer through the corner mask
 static void blend_region_mask(struct wld_renderer *base, struct buffer *buffer, int32_t dst_x, int32_t dst_y,
-                              pixman_region32_t *region, pixman_image_t *mask, unsigned generation)
+                              pixman_region32_t *region, pixman_image_t *mask, unsigned generation,
+                              int32_t mask_x, int32_t mask_y)
 {
 	struct gl_renderer *r=gl_renderer(base);
 	int count;
 	pixman_box32_t *boxes=pixman_region32_rectangles(region,&count);
-	if(!r->target || !upload(r,&buffer->base,boxes,count) || !bind_mask(r,mask,generation,dst_x,dst_y)) {
+	if(!r->target || !upload(r,&buffer->base,boxes,count) || !bind_mask(r,mask,generation,mask_x,mask_y)) {
 		r->mask_active=false;
 		return;
 	}
@@ -1762,6 +1789,8 @@ EXPORT uint32_t wld_gl_scanout_resource(struct wld_renderer *base)
 EXPORT const char *wld_gl_renderer_render_node(struct wld_renderer *base)
 {
 	static char node[96];
+	// pdnvgl draws in its own process on the NVIDIA blob, there is no render node to hand clients
+	if (wld_nvgl_is(base)) return NULL;
 	struct gl_renderer *r=gl_renderer(base);
 	PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display=(void *)eglGetProcAddress("eglQueryDisplayAttribEXT");
 	PFNEGLQUERYDEVICESTRINGEXTPROC query_string=(void *)eglGetProcAddress("eglQueryDeviceStringEXT");

@@ -56,6 +56,7 @@
 , securitySource
 , userlandBuild
 , userlandSource
+, userlandSourceFor
 , xkeyboardConfigBuild
 , xlibLocaleBuild
 , xvfbFontsBuild
@@ -316,6 +317,13 @@ let
     inherit (pkgs) gtk-layer-shell xorgproto;
   };
   # x86_64 programs through FEXCore, the runtime the kernel starts under pdpolyglot=1
+  # x86_64 Linux ELFs on arm64 PureDarwin through FEXCore + elftrans syscall translation
+  elftransX86Arm64Build = mkArm64Build ./pkgs/apple/elftrans-x86.nix {
+    fexSrc = fexWow64Build.src;
+    pkgsMusl = pkgs.pkgsMusl;
+    binutils = pkgs.binutils;
+  };
+
   pdpolyglotArm64Build = mkArm64Build ./pkgs/apps/pdpolyglot.nix {
     fexSrc = fexWow64Build.src;
     x86LibSystem = libSystemBuild;
@@ -382,7 +390,7 @@ let
     libXdmcp = xvfbLibXdmcpArm64Build;
     pdVirglShim = pdVirglShimArm64Build;
     virglWinsysSrc = ./pkgs/mesa/virgl-puredarwin;
-    virglAbiHeader = ../src/Kernel/Extensions/IOVirtIOGPU/IOVirtIOGPU3DShared.h;
+    virglAbiHeader = ../src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU3DShared.h;
     corefoundation = coreFoundationArm64Build;
     iokit = iokitArm64Build;
     inherit (pkgs) meson ninja pkg-config python3 bison flex xorgproto xtrans;
@@ -551,14 +559,14 @@ EOF
     iokit = iokitArm64Build;
     wayland = waylandArm64Build;
     waylandScanner = pkgs.wayland-scanner;
-    src = ../src/Userspace/pddecor;
+    src = ../src/Userspace/Argon/pddecor;
     protocol = ../src/ThirdParty/neuswc/protocol/pd-decoration-v1.xml;
   } // argonAppDeps);
   dockMsmArm64Build = mkArm64Build ./pkgs/apps/dock.nix ({
     librsvg = pkgs.librsvg;
     desktopPictures = pkgs.callPackage ./pkgs/apps/desktop-pictures.nix { };
     libjpeg = pkgs.libjpeg;
-    src = ../src/Userspace/Dock;
+    src = ../src/Userspace/Argon/Dock;
   } // argonAppDeps);
   # CoreAudio and AudioToolbox, the menubar's volume control links them
   audiotoolboxArm64Build = pdArm64.audiotoolbox;
@@ -566,20 +574,20 @@ EOF
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
     audiotoolbox = audiotoolboxArm64Build;
-    src = ../src/Userspace/MenuBar;
+    src = ../src/Userspace/Argon/MenuBar;
   } // argonAppDeps);
   terminalMsmArm64Build = mkArm64Build ./pkgs/apps/terminal.nix ({
-    src = ../src/Userspace/Terminal;
+    src = ../src/Userspace/Argon/Terminal;
   } // argonAppDeps);
   finderMsmArm64Build = mkArm64Build ./pkgs/apps/finder.nix ({
     librsvg = pkgs.librsvg;
-    src = ../src/Userspace/Finder;
-    appinstallSrc = ../src/Userspace/AppInstall;
+    src = ../src/Userspace/Argon/Finder;
+    appinstallSrc = ../src/Userspace/Argon/AppInstall;
     security = securityArm64Build;
   } // argonAppDeps);
   calculatorMsmArm64Build = mkArm64Build ./pkgs/apps/calculator.nix ({
     iokit = iokitArm64Build;
-    src = ../src/Userspace/Calculator;
+    src = ../src/Userspace/Argon/Calculator;
   } // argonAppDeps);
   # the apps the msm desktop had no build of, as the generic desktop has them
   settingsMsmArm64Build = mkArm64Build ./pkgs/apps/settings.nix ({
@@ -588,25 +596,24 @@ EOF
     audiotoolbox = audiotoolboxArm64Build;
     carbon = carbonArm64Build;
     security = securityArm64Build;
-    src = ../src/Userspace/Settings;
+    src = ../src/Userspace/Argon/Settings;
   } // argonAppDeps);
   # the built-in utility apps x86 ships, built with UtilityKit against the msm AppKit
   utilityAppMsmArm64 = args: mkArm64Build ./pkgs/apps/utility-app.nix ({
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
-    src = ../src/Userspace;
   } // argonAppDeps // args);
   utilityAppMsmArm64Builds = map utilityAppMsmArm64 utilityAppArm64Specs;
   # the same apps on the generic AppKit stack and virgl's mesa, for image-arm64-virt-full
-  utilityAppArm64Builds = map (args: mkArm64Build ./pkgs/apps/utility-app.nix ({
+  utilityAppArm64 = args: mkArm64Build ./pkgs/apps/utility-app.nix ({
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
-    src = ../src/Userspace;
   } // argonAppDeps // {
     appkit = pdArm64.appkit;
     quartzcore = pdArm64.quartzcore;
     mesa = mesaArm64NoxBuild;
-  } // args)) utilityAppArm64Specs;
+  } // args);
+  utilityAppArm64Builds = map utilityAppArm64 utilityAppArm64Specs;
   utilityAppArm64Specs = [
     { appName = "Text Editor"; appDir = "TextEditor"; iconSvg = "texteditor.svg"; description = "PureDarwin Text Editor: plain text documents"; }
     { appName = "Image Viewer"; appDir = "ImageViewer"; iconSvg = "imageviewer.svg"; description = "PureDarwin Image Viewer: pictures and their folder"; }
@@ -617,13 +624,13 @@ EOF
   ];
   systemInformationMsmArm64Build = mkArm64Build ./pkgs/apps/system-information.nix ({
     iokit = iokitArm64Build;
-    src = ../src/Userspace/SystemInformation;
+    src = ../src/Userspace/Argon/SystemInformation;
   } // argonAppDeps);
   loginwindowMsmArm64Build = mkArm64Build ./pkgs/apps/loginwindow.nix ({
     iokit = iokitArm64Build;
     systemConfiguration = systemConfigurationArm64Build;
     python3 = pkgs.python3;
-    src = ../src/Userspace/loginwindow;
+    src = ../src/Userspace/Argon/loginwindow;
   } // argonAppDeps);
   # the x13s's desktop: argonDesktopArm64Packages with the msm build of everything that draws through mesa
   # (neuswc, the AppKit stack and the apps). The generic ones link virgl's mesa, and pdVirglShim is virtio's
@@ -769,6 +776,12 @@ EOF
     rm -rf $out/nix-support $out/include $out/lib/pkgconfig
   '';
   msmsyncArm64Build = mkArm64Build ./pkgs/gpu/msmsync.nix { libdrmSrc = pkgs.libdrm.src; appleSdk = pkgs.appleSdk; };
+  # the x13s's video decoder tools: pdirisdec and pdiristest, the user end of PDQcomIris
+  pdirisArm64Build = mkArm64Build ./pkgs/gpu/pdiris.nix {
+    appleSdk = pkgs.appleSdk;
+    iokit = iokitArm64Build;
+    corefoundation = coreFoundationArm64Build;
+  };
   # the a690's gles stack for the x13s ramdisk: freedreno, pdgltri, msmsync + dylibs
   a690GlArm64Bundle = pkgs.runCommand "puredarwin-a690-gl-arm64" { } ''
     otool=${nativeMesonToolsDir}/bin/otool
@@ -793,6 +806,11 @@ EOF
     mkdir -p $out/usr/sbin
     cp ${pdgltriMsmArm64Build}/usr/sbin/pdgltri $out/usr/sbin/
     cp ${msmsyncArm64Build}/usr/sbin/msmsync ${msmsyncArm64Build}/usr/sbin/v3-capture ${msmsyncArm64Build}/usr/sbin/glupload $out/usr/sbin/
+    cp ${pdirisArm64Build}/usr/sbin/pdiristest ${pdirisArm64Build}/usr/sbin/pdirisdec $out/usr/sbin/
+    # pdirisdec serves VideoToolbox's pdvideod socket from the video decoder (x13s only, this bundle)
+    mkdir -p $out/System/Library/LaunchDaemons
+    cp ${pdirisArm64Build}/System/Library/LaunchDaemons/org.puredarwin.pdirisdec.plist $out/System/Library/LaunchDaemons/
+    mkdir -p $out/usr/local/share && cp -r ${pdirisArm64Build}/usr/local/share/pdiristest $out/usr/local/share/
     mkdir -p $out/usr/lib && cp ${msmsyncArm64Build}/usr/lib/pdcrash.dylib $out/usr/lib/
     # the vulkan drivers (turnip, lavapipe) are a690VkArm64Bundle's, kept off the ramdisk
     place $(ls ${mesaMsmArm64Build}/usr/lib/*.dylib | grep -v '/libvulkan_')
@@ -974,7 +992,7 @@ EOF
     mkdir -p $out/usr/local
     cp -a ${vulkanCtsArm64Build}/usr/local/deqp-vk $out/usr/local/
     chmod -R u+w $out
-    install -m755 ${../src/Kernel/Extensions/PDDRMmsm/tools/v5-cts/v5-cts.sh} $out/usr/local/deqp-vk/v5-cts.sh
+    install -m755 ${../src/Kernel/Extensions/Graphics/PDDRMmsm/tools/v5-cts/v5-cts.sh} $out/usr/local/deqp-vk/v5-cts.sh
   '';
   # the offscreen triangle, loader only
   pdvktriMsmArm64Build = mkArm64Build ./pkgs/gpu/pdvktri.nix {
@@ -1012,7 +1030,7 @@ EOF
     du -sh $out
   '';
   neuswcMsmArm64Build = mkArm64Build ./pkgs/wayland/neuswc.nix {
-    pdwmSource = ../src/Userspace/pdwm/pdwm.c;
+    pdwmSource = ../src/Userspace/Argon/pdwm/pdwm.c;
     corefoundation = coreFoundationArm64Build;
     fontconfig = fontconfigArm64Build;
     freetype = freetype2Arm64Build;
@@ -1471,11 +1489,9 @@ EOF
       enableUserspace = false;
       installUserland = false;
       installKernel = false;
-      # No prebuiltLibSystem here: src/CMakeLists.txt treats a prebuilt
-      # libSystem and add_subdirectory(Libraries) as mutually exclusive
-      # branches, so passing one would leave the DiskArbitration target
-      # undefined. SystemConfiguration is built the same way for the same
-      # reason.
+      # the arm64 libSystem's link stub, src/Libraries configures only its headers
+      prebuiltLibSystem = libSystemArm64Build;
+      libSystemHeadersOnly = true;
       puredarwinArch = "arm64";
       inherit arm64CrossToolchain;
       extraCmakeFlags = [
@@ -1514,6 +1530,7 @@ EOF
   securityArm64Build = mkArm64Build ./pkgs/apple/security.nix {
     pname = "puredarwin-security-arm64";
     puredarwinArch = "arm64";
+    libSystem = libSystemArm64Build;
     inherit mkPureDarwinBuild arm64CrossToolchain;
     corefoundation = coreFoundationArm64Build;
     libobjc = libobjcArm64Build;
@@ -1530,6 +1547,7 @@ EOF
     else symptomReporterBuild.override {
       puredarwinArch = "arm64";
       inherit arm64CrossToolchain;
+      prebuiltLibSystem = libSystemArm64Build;
     };
   systemConfigurationArm64Build =
   let base = mkSystemConfigurationBuild {
@@ -1538,6 +1556,7 @@ EOF
     security = securityArm64Build;
     iokit = iokitArm64Build;
     symptomReporter = symptomReporterArm64Build;
+    libSystem = libSystemArm64Build;
   };
   in if base == null then null else base.override {
     puredarwinArch = "arm64";
@@ -1655,7 +1674,7 @@ EOF
   pdVirglShimArm64Build =
   (mkPureDarwinBuild {
       pname = "puredarwin-pd-virgl-shim-arm64";
-      src = userlandSource;
+      src = userlandSourceFor "puredarwin-pd-virgl-shim-source" [ "Graphics/pd-virgl-shim" ];
       buildTargets = [ "pd_virgl_shim" ];
       enableProjects = false;
       enableKernel = false;
@@ -1671,7 +1690,7 @@ EOF
         mkdir -p $out/usr/lib $out/include
         ar=${arm64CrossToolchain}/bin/arm64-apple-darwin20.4-ar
         mkdir -p repack && ( cd repack && \
-          "$ar" x ../build-nix/src/Userspace/pd-virgl-shim/libpd_virgl_shim.a )
+          "$ar" x ../build-nix/src/Userspace/Graphics/pd-virgl-shim/libpd_virgl_shim.a )
         ${arm64CrossToolchain}/bin/arm64-apple-darwin20.4-clang \
           -dynamiclib -fuse-ld=${nativeLd}/bin/ld -nostdlib \
           -L${libSystemArm64Build}/usr/lib \
@@ -1759,8 +1778,7 @@ EOF
     libobjc = libobjcArmv6Build;
     compilerRt = compilerRtArmv6Build;
   };
-  # No prebuiltLibSystem here: that takes the prebuilt_libsystem.cmake branch in
-  # src/CMakeLists.txt, which skips Libraries/ entirely and with it IOKitCF.
+  # keeps the base's prebuilt root, an archive links nothing against it
   iokitCFStaticArmv6Build = iokitCFStaticBuild.override {
     puredarwinArch = "armv6";
     compilerRt = compilerRtArmv6Build;
@@ -1993,7 +2011,8 @@ EOF
       openglFramework = openglFrameworkArm64NoxBuild;
       opensslThreadsBuild = opensslThreadsArm64Build;
       pangoNoxBuild = pangoArm64NoxBuild;
-      utilityApp = throw "nix/pd: no arm64 build of utilityApp";
+      # the built-in utility apps, the same builds image-arm64-virt-full ships
+      utilityApp = utilityAppArm64;
       xkbcommonNoxBuild = xkbcommonArm64NoxBuild;
     };
     # what arm64 builds differently from the shared definitions
@@ -2234,8 +2253,12 @@ EOF
     fastfetchNoGLArm64Build
   ];
   imageExtraPackagesArm64Nox = [
+    pdArm64.elftrans
+    elftransX86Arm64Build
     zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build
-  ] ++ lib.attrValues imageExtraPackageSetArm64Nox ++ argonDesktopArm64Packages;
+  ] ++ lib.attrValues imageExtraPackageSetArm64Nox ++ argonDesktopArm64Packages
+    # the utility apps the dock and Finder open, as image-wayland has them
+    ++ utilityAppArm64Builds;
   # the generic image's extra set for the x13s, all but sway (with wlroots) and the virtio gpu stack: virgl's
   # mesa, its gbm, demos and libdrm (the a690 bundle has msm's), pd-virgl-shim, and fastfetch's gl build
   # with sqlite as a dylib too, the set's sqlite is static and its sqlite3 tool alone
@@ -2248,12 +2271,12 @@ EOF
   ])) (lib.attrValues imageExtraPackageSetArm64Nox);
   imageExtraPackagesArm64Tools = [ pdArm64.libsqlite3Dylib pdArm64."mslc-pd" pdArm64.top pdArm64.libutilDylib ];
   # image-arm64-virt-full: image-arm64-virt-wayland's set (the virgl desktop, toolchain, networking, gtk) plus
-  # what the x13s image adds that is not x13s hardware: the configd set, sudo, the utility apps, appinstall
+  # what the x13s image adds that is not x13s hardware: the configd set, sudo, appinstall
   # and the root extras, and the command line tools the x86 image has. No dtrace, the virt kc has no
   # config_dtrace; no Web, webkitgtk has no arm64 build yet
   imageExtraPackagesArm64VirtFull = imageExtraPackagesArm64Nox
     ++ [ securityArm64Build symptomReporterArm64Build systemConfigurationArm64Build sudoArm64Build ]
-    ++ imageExtraPackagesArm64Tools ++ utilityAppArm64Builds ++ argonDesktopRootExtrasArm64
+    ++ imageExtraPackagesArm64Tools ++ argonDesktopRootExtrasArm64
     ++ (with pdArm64; [ less vim unzip bzip2 ]);
   # the Argon session as image-wayland has it: neuswc with pdwm, the AppKit apps and org.puredarwin.argon
   argonDesktopArm64Packages = with pdArm64; [
@@ -2352,7 +2375,8 @@ EOF
       "IO80211Family.kext" "PDQwx.kext"
       "PDTegraSDMMC.kext" "PDSun50iSD.kext"
       "PDI2CFamily.kext" "PDQcomTLMM.kext" "PDQcomGeniI2C.kext" "PDGadgetFamily.kext" "PDQcomUSB.kext" "PDTegraUSB.kext" "PDI2CHID.kext"
-      "PDQcomSDHCI.kext" "PDUZ801LED.kext" "PDAdreno.kext" "PDQcomWCNSS.kext" "PDFBSDwcn36xx.kext"
+      "PDQcomSDHCI.kext" "PDUZ801LED.kext" "PDAdreno.kext" "PDQcomWCNSS.kext" "PDFBSDwcn36xx.kext" "PDQcomIris.kext"
+      "PDQcomSCM.kext" "PDQcomSMEM.kext" "PDQcomPAS.kext" "PDQcomGlink.kext" "PDQcomQRTR.kext" "PDQcomBattMgr.kext" "PDQcomSCMI.kext" "PDQcomTsens.kext" "PDQcomSPMI.kext" "PDQcomUCSI.kext"
       "PDPowerVR.kext" "PDSun60iDisplay.kext" "PDTegraDisplay.kext" "PDTegraXUSB.kext" "PDUSBNCM.kext"
       # the bundle ids Inferno's s8000 kernel patcher looks up
       "PDStubAppleMobileFileIntegrity.kext" "PDStubAppleImage4.kext" "PDStubImage4.kext" "PDStubAppleFirmwareUpdateKext.kext" "PDStubAppleS5L8960XWatchDogTimer.kext"
@@ -2365,7 +2389,8 @@ EOF
       "PDStubAppleMobileFileIntegrity.kext" "PDStubAppleImage4.kext" "PDStubImage4.kext" "PDStubAppleFirmwareUpdateKext.kext" "PDStubAppleS5L8960XWatchDogTimer.kext"
       "PDTegraSDMMC.kext" "PDSun50iSD.kext"
       "PDI2CFamily.kext" "PDQcomTLMM.kext" "PDQcomGeniI2C.kext" "PDGadgetFamily.kext" "PDQcomUSB.kext" "PDTegraUSB.kext" "PDI2CHID.kext"
-      "PDQcomSDHCI.kext" "PDUZ801LED.kext" "PDAdreno.kext" "PDQcomWCNSS.kext" "PDFBSDwcn36xx.kext"
+      "PDQcomSDHCI.kext" "PDUZ801LED.kext" "PDAdreno.kext" "PDQcomWCNSS.kext" "PDFBSDwcn36xx.kext" "PDQcomIris.kext"
+      "PDQcomSCM.kext" "PDQcomSMEM.kext" "PDQcomPAS.kext" "PDQcomGlink.kext" "PDQcomQRTR.kext" "PDQcomBattMgr.kext" "PDQcomSCMI.kext" "PDQcomTsens.kext" "PDQcomSPMI.kext" "PDQcomUCSI.kext"
       "PDPowerVR.kext" "PDSun60iDisplay.kext" "PDTegraDisplay.kext" "PDTegraXUSB.kext" "PDUSBNCM.kext"
       "IOPCIFamily.kext" "IOStorageFamily.kext" "IOCDStorageFamily.kext"
       "IODVDStorageFamily.kext" "IOBDStorageFamily.kext" "IOVirtIOFamily.kext"
@@ -2833,6 +2858,7 @@ in
     compilerRtArm64Build
     wineArm64Build
     asmjitTestArm64Build
+    elftransX86Arm64Build
     pdpolyglotArm64Build
     gtkLayerShellArm64Build
     libgbmArm64Build

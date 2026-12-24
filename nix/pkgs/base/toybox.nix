@@ -7,6 +7,8 @@
 , toybox
 , gnumake
 , zlib
+# images that ship bsdtar as /usr/bin/tar leave toybox's tar wrapper out
+, withTarWrapper ? true
 , targetTriple ? "x86_64-apple-darwin20.4"
 , appleSdk
 }:
@@ -20,12 +22,17 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ gnumake ];
 
+  # ls -l with POSIX dates, automake's mdate-sh and others read them
+  patches = [ ../../patches/toybox-ls-posix-date.patch ];
 
   postPatch = ''
     # BSD/macOS ln -h is a synonym for -n; cp -c asks for clonefile with fallback to regular copy
     sed -i 's/NEWTOY(ln, "<1rt:Tvnfs"/NEWTOY(ln, "<1rt:Tvnhfs"/' toys/posix/ln.c
     sed -i 's/FLAG(n)||FLAG(T)/FLAG(n)||FLAG(h)||FLAG(T)/' toys/posix/ln.c
     sed -i 's/NEWTOY(cp, "<1(preserve):;/NEWTOY(cp, "<1(preserve):;c/' toys/posix/cp.c
+    # cp -p keeps extended attributes on macOS
+    sed -i 's/TT.pflags = _CP_mode|_CP_ownership|_CP_timestamps;/TT.pflags = _CP_mode|_CP_ownership|_CP_timestamps|_CP_xattr;/' toys/posix/cp.c
+    grep -q '_CP_timestamps|_CP_xattr;' toys/posix/cp.c
   '';
 
   configurePhase = ''
@@ -51,7 +58,9 @@ stdenv.mkDerivation {
       RESET RM RMDIR SED SEQ SH SLEEP SORT STAT \
       TAIL TAR TEST TOUCH TR TRUE \
       TIMEOUT TRUNCATE TTY UNAME UNIQ VI WC WHICH WHOAMI XARGS YES \
-      MD5SUM CKSUM SHA1SUM SHA256SUM SHA512SUM; do
+      MD5SUM CKSUM SHA1SUM SHA256SUM SHA512SUM \
+      CAL CHGRP CPIO EGREP FGREP GETCONF GROUPS INSTALL LOGGER SHUF \
+      TAC TIME UUIDGEN W WHO XXD ZCAT BZCAT; do
       if LC_ALL=C grep -q "^CONFIG_''${opt}=" .config 2>/dev/null; then
         sed -i "s/^CONFIG_''${opt}=.*/CONFIG_''${opt}=y/" .config
       elif LC_ALL=C grep -q "^# CONFIG_''${opt} is not set" .config 2>/dev/null; then
@@ -79,8 +88,9 @@ stdenv.mkDerivation {
       | tr 'A-Z' 'a-z' > $out/applets.txt
     # toybox answers to nc as netcat, scripts call it by that name
     grep -qx netcat $out/applets.txt && echo nc >> $out/applets.txt
-    # Mac programs spawn tar by its /usr/bin path and pass bsdtar's metadata switch, which toybox tar does not know
     mkdir -p $out/usr/bin
+    ${lib.optionalString withTarWrapper ''
+    # Mac programs spawn tar by its /usr/bin path and pass bsdtar's metadata switch, which toybox tar does not know
     cat > $out/usr/bin/tar <<'WRAP'
 #!/bin/sh
 n=$#
@@ -94,6 +104,7 @@ done
 exec /bin/toybox tar "$@"
 WRAP
     chmod 755 $out/usr/bin/tar
+    ''}
     # Mac scripts check downloads with shasum -a N (Claude Code's install.sh for one), toybox only has shaNsum
     cat > $out/usr/bin/shasum <<'WRAP'
 #!/bin/sh

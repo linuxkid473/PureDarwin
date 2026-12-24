@@ -70,6 +70,8 @@ struct pd_wpa {
 	bool			have_ptk;
 	uint64_t		replay;
 	bool			have_replay;
+	// first handshake messages seen this join, the access point repeats it when it rejects our answer
+	int			msg1;
 };
 
 static struct pd_wpa sWpa[PD_WPA_MAX_VAPS];
@@ -393,6 +395,7 @@ handle_key(struct pd_wpa *wpa, struct ifnet *ifp, const uint8_t *aa,
 			wpa->ptk, sizeof(wpa->ptk));
 		wpa->have_ptk = true;
 
+		wpa->msg1++;
 		send_key(wpa, ifp, aa, eapol[0], 2 | KEYINFO_PAIRWISE | KEYINFO_MIC,
 			key->replay, wpa->snonce, wpa->ie, wpa->ielen);
 		if_printf(ifp, "wpa: 4-way message 1, sent 2\n");
@@ -434,6 +437,11 @@ handle_key(struct pd_wpa *wpa, struct ifnet *ifp, const uint8_t *aa,
 		if (error == 0 && plainlen > 0)
 			error = install_gtk(wpa, ifp, plain, plainlen, key->rsc);
 		// a station's port opens with its keys, MLME AUTHORIZE is for hostap only
+		if (error == 0) {
+			struct ieee80211_node *ni = ieee80211_ref_node(vap->iv_bss);
+			ieee80211_node_authorize(ni);
+			ieee80211_free_node(ni);
+		}
 		if_printf(ifp, "wpa: 4-way message 3, sent 4, keys %s\n",
 			error == 0 ? "installed" : "failed");
 		return;
@@ -569,4 +577,18 @@ pd_wpa_reset(struct ieee80211vap *vap)
 		wpa->vap = vap;
 	}
 	mtx_unlock(&sWpaLock);
+}
+
+int
+pd_wpa_msg1_count(struct ieee80211vap *vap)
+{
+	int n = 0;
+
+	wpa_init();
+	mtx_lock(&sWpaLock);
+	struct pd_wpa *wpa = wpa_for(vap, false);
+	if (wpa != NULL && wpa->active)
+		n = wpa->msg1;
+	mtx_unlock(&sWpaLock);
+	return n;
 }

@@ -8,15 +8,28 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 
 #include "pd_drm_fb.h"
 
 extern "C" const char *pd_driver_last_error(void);
 extern "C" int switch_to_video_console(void);
 extern "C" void vc_progress_set(boolean_t enable, uint32_t vc_delay);
+extern "C" void vc_panic_console_set(vm_offset_t base, uint32_t width, uint32_t height,
+	uint32_t rowbytes, uint32_t depth);
 
 // set at power-off and restart once the console has the screen back, a presenter flips no more after it
 static volatile bool pd_drm_console_back;
+
+// kernel mappings of display 0's scanout buffers for the panic console: the one that lit it, the
+// flip pair and a console buffer of its own. A panic can not map anything, so they are made here
+#define kPDPanicMaps 3
+static struct {
+	uint64_t key;		// physical address, or the descriptor for drivers with buffer_memory
+	IOMemoryMap *map;
+} pd_panic_maps[kPDPanicMaps];
+static unsigned pd_panic_next;
+static IOLock *pd_panic_lock;
 
 
 
@@ -43,8 +56,13 @@ class PDDRMFramebuffer : public IOFramebuffer
 	static void switchTest(thread_call_param_t self, thread_call_param_t);
 	void spawnDisplays();
 	void restoreConsole();
+	void panicConsoleForget();
+	void publishBrightness();
 
 public:
+	// points the panic console at the buffer on screen, index is the flip buffer or -1 for
+	// what on_screen reports
+	void panicConsoleShow(int index);
 	int display() const { return fDisplay; }
 	// the mode list, the EDID and the connector as registry properties, for displaymode
 	void publishModes();
@@ -52,6 +70,8 @@ public:
 	IOReturn userSetMode(IODisplayModeID displayMode);
 	IOReturn userAddMode(const struct pd_drm_fb_mode *timing, IODisplayModeID *displayMode);
 	IOReturn userSetEDID(const void *data, uint32_t size);
+	IOReturn userSetBrightness(uint64_t level);
+	IOReturn userSetPower(uint64_t enabled);
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	IOReturn registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc,
@@ -141,9 +161,14 @@ PDDRMFramebuffer::start(IOService *provider)
 		setProperty("PDDisplayInternal", connector.internal != 0);
 	}
 	publishModes();
+	publishBrightness();
 	registerService();
-	if (fDisplay == 0)
+	if (fDisplay == 0) {
+		if (pd_panic_lock == NULL)
+			pd_panic_lock = IOLockAlloc();
+		panicConsoleShow(-1);
 		spawnDisplays();
+	}
 
 	// IOGOPFramebuffer stays registered: terminating an IOFramebuffer from another driver's
 	// start panics in IOFramebuffer::terminate, and neuswc picks this one over it
@@ -189,6 +214,8 @@ PDDRMFramebuffer::stop(IOService *provider)
 		thread_call_free(fSwitchCall);
 		fSwitchCall = NULL;
 	}
+	if (fDisplay == 0)
+		panicConsoleForget();
 	if (pd_drm_fb != NULL) {
 		pd_drm_fb->changed_context[fDisplay] = NULL;
 		// the buffers belong to the display client, display 0 hands them all back
@@ -240,12 +267,93 @@ PDDRMFramebuffer::displayChanged(void *context)
 			mode.height, mode.refresh);
 	}
 	self->fMode = 1;
+	self->panicConsoleShow(-1);
 	self->publishModes();
 	if (self->fConnectProc != NULL)
 		self->fConnectProc(self->fConnectTarget, self->fConnectRef);
 	// a monitor that was plugged in gets its framebuffer
 	if (self->fDisplay == 0)
 		self->spawnDisplays();
+}
+
+void
+PDDRMFramebuffer::panicConsoleShow(int index)
+{
+	struct pd_drm_fb_info info;
+	IOMemoryDescriptor *md = NULL;
+	IOMemoryMap *map = NULL, *old = NULL;
+	uint64_t key = 0, phys;
+	IOByteCount size;
+	unsigned i;
+
+	if (fDisplay != 0 || pd_drm_fb == NULL || pd_panic_lock == NULL || pd_drm_console_back)
+		return;
+	IOLockLock(pd_panic_lock);
+	// nothing on screen we know of means no panic console rather than a stale one
+	vc_panic_console_set(0, 0, 0, 0, 0);
+	if (pd_drm_fb->on_screen(fDisplay, &info) != 0 || info.width == 0 || info.height == 0)
+		goto out;
+	size = (IOByteCount)info.pitch * info.height;
+	if (index >= 0 && pd_drm_fb->buffer_memory != NULL) {
+		// the descriptor comes with a reference for the caller
+		md = static_cast<IOMemoryDescriptor *>(pd_drm_fb->buffer_memory(fDisplay, index));
+		if (md == NULL)
+			goto out;
+		key = (uintptr_t)md;
+	} else if (index >= 0) {
+		if (pd_drm_fb->buffer(fDisplay, index, &phys) != 0)
+			goto out;
+		key = phys;
+	} else
+		key = info.phys;
+	if (key == 0)
+		goto out;
+
+	for (i = 0; i < kPDPanicMaps; i++) {
+		if (pd_panic_maps[i].map != NULL && pd_panic_maps[i].key == key &&
+		    pd_panic_maps[i].map->getLength() >= size) {
+			map = pd_panic_maps[i].map;
+			break;
+		}
+	}
+	if (map == NULL) {
+		if (md == NULL) {
+			IODeviceMemory *dm = IODeviceMemory::withRange(key, size);
+			if (dm == NULL)
+				goto out;
+			map = dm->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+			dm->release();
+		} else if (md->getLength() >= size)
+			map = md->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+		if (map == NULL)
+			goto out;
+		i = pd_panic_next++ % kPDPanicMaps;
+		old = pd_panic_maps[i].map;
+		pd_panic_maps[i].key = key;
+		pd_panic_maps[i].map = map;
+	}
+	// the scanout is XRGB8888, which the console writes as 32 bit pixels
+	vc_panic_console_set((vm_offset_t)map->getVirtualAddress(), info.width, info.height,
+		info.pitch, 32);
+out:
+	IOLockUnlock(pd_panic_lock);
+	// the console no longer points at an evicted map, so it can go
+	OSSafeReleaseNULL(old);
+	OSSafeReleaseNULL(md);
+}
+
+void
+PDDRMFramebuffer::panicConsoleForget()
+{
+	if (pd_panic_lock == NULL)
+		return;
+	IOLockLock(pd_panic_lock);
+	vc_panic_console_set(0, 0, 0, 0, 0);
+	for (unsigned i = 0; i < kPDPanicMaps; i++) {
+		OSSafeReleaseNULL(pd_panic_maps[i].map);
+		pd_panic_maps[i].key = 0;
+	}
+	IOLockUnlock(pd_panic_lock);
 }
 
 // the display shows the buffer that lit it again and the kernel's text console draws there
@@ -260,6 +368,7 @@ PDDRMFramebuffer::restoreConsole()
 	if (pe == NULL || pd_drm_fb == NULL || pd_drm_console_back)
 		return;
 	pd_drm_console_back = true;
+	vc_panic_console_set(0, 0, 0, 0, 0);
 	if (pd_drm_fb->cursor_image)
 		(void)pd_drm_fb->cursor_image(fDisplay, NULL, 0, 0);
 	if (pd_drm_fb->restore_console)
@@ -363,6 +472,7 @@ PDDRMFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
 	}
 	fInfo = info;
 	fMode = displayMode;
+	panicConsoleShow(-1);
 	IOLog("PDDRMFramebuffer: mode %d is %ux%u@%u at phys 0x%llx\n", (int)displayMode,
 		fInfo.width, fInfo.height, fInfo.refresh, fInfo.phys);
 	publishModes();
@@ -378,6 +488,54 @@ pd_dict_set_number(OSDictionary *dict, const char *key, uint64_t value)
 		dict->setObject(key, number);
 		number->release();
 	}
+}
+
+void
+PDDRMFramebuffer::publishBrightness()
+{
+	uint32_t value, maximum;
+	if (!pd_drm_fb->get_brightness ||
+	    pd_drm_fb->get_brightness(fDisplay, &value, &maximum) != 0)
+		return;
+	OSDictionary *brightness = OSDictionary::withCapacity(2);
+	if (brightness != NULL) {
+		pd_dict_set_number(brightness, "Value", value);
+		pd_dict_set_number(brightness, "Maximum", maximum);
+		setProperty("PDDisplayBrightness", brightness);
+		brightness->release();
+	}
+}
+
+IOReturn
+PDDRMFramebuffer::userSetBrightness(uint64_t level)
+{
+	if (!pd_drm_fb->set_brightness)
+		return kIOReturnUnsupported;
+	if (level > UINT32_MAX)
+		return kIOReturnBadArgument;
+	if (pd_drm_fb->set_brightness(fDisplay, static_cast<uint32_t>(level)) != 0)
+		return kIOReturnError;
+	publishBrightness();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+PDDRMFramebuffer::userSetPower(uint64_t enabled)
+{
+	if (!pd_drm_fb->set_power)
+		return kIOReturnUnsupported;
+	if (enabled > 2)
+		return kIOReturnBadArgument;
+	int result = pd_drm_fb->set_power(fDisplay, enabled == 1);
+	if (enabled == 2 && result == 0) {
+		IOSleep(2000);
+		result = pd_drm_fb->set_power(fDisplay, 1);
+		if (result != 0)
+			result = pd_drm_fb->set_power(fDisplay, 1);
+	}
+	if (result == -ENOTSUP)
+		return kIOReturnUnsupported;
+	return result == 0 ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 // PDDisplayModes: one dictionary per mode, ID as setDisplayMode takes it. IODisplayEDID: what the
@@ -418,7 +576,7 @@ PDDRMFramebuffer::publishModes()
 	}
 	setProperty("PDDisplayModes", modes);
 	modes->release();
-	setProperty("PDDisplayModeControl", pd_drm_fb->add_mode != NULL ? "drm" : "drm-fixed");
+	setProperty("PDDisplayModeControl", (pd_drm_fb->add_mode != NULL || count > 1) ? "drm" : "drm-fixed");
 
 	struct pd_drm_fb_connector connector;
 	bzero(&connector, sizeof(connector));
@@ -642,6 +800,7 @@ PDDRMPresenter::clientClose(void)
 		error = pd_drm_fb->restore_console(fFramebuffer->display());
 	else if (pd_drm_fb != NULL)
 		pd_drm_fb->flip(fFramebuffer->display(), 0, &sequence, &ns);
+	fFramebuffer->panicConsoleShow(pd_drm_fb && pd_drm_fb->restore_console ? -1 : 0);
 	terminate();
 	return error ? kIOReturnIOError : kIOReturnSuccess;
 }
@@ -694,6 +853,8 @@ PDDRMPresenter::flip(OSObject *target, void *reference, IOExternalMethodArgument
 		return kIOReturnNotReady;
 	if (pd_drm_fb->flip(display, (int)args->scalarInput[0], &sequence, &ns) != 0)
 		return kIOReturnError;
+	// a panic draws into the buffer this flip put on screen
+	((PDDRMPresenter *)target)->fFramebuffer->panicConsoleShow((int)args->scalarInput[0]);
 	// a sign of life: the first flips, then one line per thousand
 	if (++sFlips <= 3 || sFlips % 1000 == 0)
 		IOLog("PDDRMFramebuffer: flip %llu to buffer %llu at vblank %llu, %llu us after the last\n",
@@ -828,6 +989,8 @@ enum {
 	kPDDRMModeSet = 0,		// in: mode ID
 	kPDDRMModeAdd = 1,		// struct in: pd_drm_fb_mode, out: the new mode's ID
 	kPDDRMModeSetEDID = 2,		// struct in: the EDID, empty for the monitor's own
+	kPDDRMModeSetBrightness = 3,	// in: panel-native brightness level
+	kPDDRMModeSetPower = 4,		// in: 0 off, 1 on, 2 timed off and wake
 	kPDDRMModeMethodCount
 };
 
@@ -841,6 +1004,8 @@ class PDDRMModeClient : public IOUserClient
 	static IOReturn setMode(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	static IOReturn addMode(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	static IOReturn setEDID(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn setBrightness(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn setPower(OSObject *target, void *reference, IOExternalMethodArguments *args);
 
 public:
 	void setAdmin(bool admin) { fAdmin = admin; }
@@ -897,6 +1062,18 @@ PDDRMModeClient::setEDID(OSObject *target, void *reference, IOExternalMethodArgu
 }
 
 IOReturn
+PDDRMModeClient::setBrightness(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	return ((PDDRMModeClient *)target)->fFramebuffer->userSetBrightness(args->scalarInput[0]);
+}
+
+IOReturn
+PDDRMModeClient::setPower(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	return ((PDDRMModeClient *)target)->fFramebuffer->userSetPower(args->scalarInput[0]);
+}
+
+IOReturn
 PDDRMModeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
 {
@@ -904,11 +1081,13 @@ PDDRMModeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *ar
 		{ &PDDRMModeClient::setMode, 1, 0, 0, 0 },
 		{ &PDDRMModeClient::addMode, 0, sizeof(struct pd_drm_fb_mode), 1, 0 },
 		{ &PDDRMModeClient::setEDID, 0, kIOUCVariableStructureSize, 0, 0 },
+		{ &PDDRMModeClient::setBrightness, 1, 0, 0, 0 },
+		{ &PDDRMModeClient::setPower, 1, 0, 0, 0 },
 	};
 
 	if (selector >= kPDDRMModeMethodCount || pd_drm_fb == NULL)
 		return kIOReturnBadArgument;
-	if (selector != kPDDRMModeSet && !fAdmin)
+	if (selector != kPDDRMModeSet && selector != kPDDRMModeSetBrightness && !fAdmin)
 		return kIOReturnNotPrivileged;
 	return IOUserClient::externalMethod(selector, args,
 		(IOExternalMethodDispatch *)&methods[selector], this, reference);

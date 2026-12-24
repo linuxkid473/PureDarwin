@@ -1,0 +1,132 @@
+#!/bin/sh
+# argon-session [CLIENT ARGS...]: Argon, PureDarwin's desktop. neuswc with pdwm, the Dock, the menu bar
+# and one client, the Wayland counterpart of startx with xterm. CLIENT defaults to Terminal.app.
+#
+# Copyright (c) 2026 The PureDarwin Project
+# SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+# an image that boots to the text console has /etc/pd-boot-to-console: at boot nothing is started, and a clean
+# exit keeps launchd from trying again. /usr/bin/desktop sets ARGON_START
+if [ -z "$ARGON_START" ] && [ -f /etc/pd-boot-to-console ]; then
+    exit 0
+fi
+
+# the session runs in the user's gui domain, where launchd keeps its LaunchAgents
+if [ -z "$ARGON_IN_GUI_DOMAIN" ] && [ -x /usr/libexec/gui-session ]; then
+    ARGON_IN_GUI_DOMAIN=1 exec /usr/libexec/gui-session "$0" "$@"
+fi
+export ARGON_IN_GUI_DOMAIN
+: "${XDG_RUNTIME_DIR:=/var/run/user/0}"
+export XDG_RUNTIME_DIR
+# launchd empties /var/run at boot, so the runtime directory is made here
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR" || exit 1
+
+# an image can give the compositor its own environment and log, its GL drivers or ARGON_GFX
+NEUSWC_ENV=
+NEUSWC_LOG=
+[ -r /etc/neuswc.env ] && . /etc/neuswc.env
+# the user's choice of render GPU and compositing, GPU=... and GFX=... lines a Settings pane can write,
+# after the image's defaults so it wins
+argon_conf=/Library/Preferences/org.puredarwin.argon.conf
+argon_key() {
+    [ -r "$argon_conf" ] || return 0
+    sed -n "/^$1=[A-Za-z0-9:\/._-]*\$/{ s/^[^=]*=//; h; }; \$ { x; p; }" "$argon_conf"
+}
+argon_gpu=$(argon_key GPU)
+argon_gfx=$(argon_key GFX)
+[ -n "$argon_gpu" ] && NEUSWC_ENV="$NEUSWC_ENV ARGON_GPU=$argon_gpu"
+[ -n "$argon_gfx" ] && NEUSWC_ENV="$NEUSWC_ENV ARGON_GFX=$argon_gfx"
+if [ -n "$NEUSWC_LOG" ]; then
+    env $NEUSWC_ENV /bin/neuswc 2>>"$NEUSWC_LOG" &
+else
+    env $NEUSWC_ENV /bin/neuswc &
+fi
+compositor=$!
+
+# how toolkits and tools such as fastfetch tell which desktop they run in
+XDG_CURRENT_DESKTOP=Argon
+XDG_SESSION_DESKTOP=Argon
+export XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP
+
+# libwayland-server names its first socket wayland-0; AppKit waits for it to appear
+WAYLAND_DISPLAY=wayland-0
+export WAYLAND_DISPLAY
+
+# a busy host can take many seconds to start the compositor, the wait ends early if it exits
+attempt=0
+while [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; do
+    if ! kill -0 "$compositor" 2>/dev/null; then
+        wait "$compositor"
+        exit 1
+    fi
+    if [ "$attempt" -ge 60 ]; then
+        echo "argon-session: timed out waiting for $WAYLAND_DISPLAY" >&2
+        kill "$compositor" 2>/dev/null
+        wait "$compositor"
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+
+# the install drive and ISO carry this file. Nobody has an account there yet and writing disks takes root, so they
+# open the installer in this root session without a login. Only root can make a file in /, and pdinstall leaves it off
+# the system it installs, which asks for its accounts as always
+installer="/Applications/Install PureDarwin.app/Contents/MacOS/Installer"
+[ -f /.pd-install-media ] && [ -x "$installer" ] || installer=
+
+# with local accounts the screen asks who is there, the compositor stays up across logins
+loginwindow=/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
+if [ -z "$installer" ] && [ -s /var/db/dslocal/nodes/Default/users.passwd ] && [ -x "$loginwindow" ]; then
+    while kill -0 $compositor 2>/dev/null; do
+        "$loginwindow"
+        echo "argon-session: loginwindow exited with status $?" >&2
+        sleep 1
+    done
+    exit 0
+fi
+
+# desktop services come back if they crash or are killed, as launchd brings back macOS's Dock,
+# for as long as the compositor runs. A crash right after a start waits longer each time, up to a minute
+keep() {
+    quick=0
+    while kill -0 $compositor 2>/dev/null; do
+        started=$(date +%s 2>/dev/null || echo 0)
+        "$@"
+        status=$?
+        if [ $(( $(date +%s 2>/dev/null || echo 0) - started )) -lt 10 ]; then
+            quick=$((quick + 1))
+        else
+            quick=0
+        fi
+        delay=$((quick * quick))
+        [ "$delay" -lt 1 ] && delay=1
+        [ "$delay" -gt 60 ] && delay=60
+        echo "argon-session: $1 exited with status $status, starting it again in ${delay}s" >&2
+        sleep "$delay"
+    done
+}
+
+# the Dock draws the desktop picture, the menu bar serves every app's menus, both before the first client
+keep /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock &
+dock=$!
+# title bars for windows that ask the compositor to draw them, foot, Qt, SDL and Wine
+keep /System/Library/CoreServices/pddecor.app/Contents/MacOS/pddecor 2>/dev/console &
+pddecor=$!
+keep /System/Library/CoreServices/MenuBar.app/Contents/MacOS/MenuBar &
+menubar=$!
+# Finder draws the desktop's icons over the picture, with no window of its own until asked
+keep /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder -desktop &
+finder=$!
+
+if [ -n "$installer" ]; then
+    # Terminal is in the Dock
+    set -- "$installer"
+elif [ $# -eq 0 ]; then
+    set -- /Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+fi
+# the first app is only the opening window, quitting it must leave the desktop running
+"$@" &
+
+wait $compositor
+kill $menubar $dock $pddecor $finder 2>/dev/null

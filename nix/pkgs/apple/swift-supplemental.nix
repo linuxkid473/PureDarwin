@@ -1,5 +1,5 @@
 # swift-supplemental.nix - Observation, Synchronization, os and the string processing modules (_RegexParser,
-# _StringProcessing, RegexBuilder) of Swift 6.3.3, built on the swift runtime as /usr/lib/swift
+# _StringProcessing, RegexBuilder) of Swift, built on the swift runtime as /usr/lib/swift
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
@@ -18,26 +18,18 @@
 }:
 
 let
+  swiftRelease = import ./swift-release.nix;
+  swiftSources = swiftRelease.sources fetchFromGitHub;
   arch = if lib.hasPrefix "arm64" targetTriple then "arm64" else "x86_64";
   platdef = lib.optionalString (arch == "arm64") "-DXNU_PLATFORM_MacOSX=1";
 
-  swiftSrc = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-7/jT/U0sOsr4iWnCluyUWjnD/XH5CnPyAG9EQ+Nq+tI=";
-  };
+  swiftSrc = swiftSources.swift;
   # _StringProcessing and RegexBuilder live in their own repository, pinned by the same tag
-  stringProcessing = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift-experimental-string-processing";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-ENnaw/1UN9PnVLTZujtpfGs5d1e3Z+5Z6EjiwM/8alU=";
-  };
+  stringProcessing = swiftSources.stringProcessing;
 in
 stdenv.mkDerivation {
   pname = "puredarwin-swift-supplemental";
-  version = "6.3.3";
+  inherit (swiftRelease) version;
 
   dontUnpack = true;
   outputs = [ "out" "dev" ];
@@ -92,7 +84,7 @@ stdenv.mkDerivation {
 
     # Observation, the @Observable macro is the host toolchain's ObservationMacros plugin
     O=$S/stdlib/public/Observation/Sources/Observation
-    $B Observation "$O/Locking.swift $O/Observable.swift $O/ObservationRegistrar.swift $O/ObservationTracking.swift $O/Observations.swift $O/ThreadLocal.swift ${overlaySrc}/Observation/PDObservationTLS.c" \
+    $B Observation "$O/ContinuousObservation.swift $O/Locking.swift $O/Observable.swift $O/ObservationRegistrar.swift $O/ObservationTracking.swift $O/Observations.swift $O/ThreadLocal.swift ${overlaySrc}/Observation/PDObservationTLS.c" \
       $COMMON $EXP -enable-experimental-feature Macros -enable-experimental-feature ExtensionMacros
 
     # the os module: Logger, OSLog and OSAllocatedUnfairLock for swift-foundation and apps
@@ -131,7 +123,7 @@ stdenv.mkDerivation {
   # the upstream sources it is built from, for their licence and NOTICE files
   passthru.licenceSrcs = [ swiftSrc stringProcessing ];
   meta = {
-    description = "Swift 6.3.3 Observation, Synchronization and string processing for PureDarwin (/usr/lib/swift)";
+    description = "Swift Observation, Synchronization and string processing for PureDarwin (/usr/lib/swift)";
     license = lib.licenses.asl20;
     platforms = lib.platforms.unix;
   };

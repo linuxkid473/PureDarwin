@@ -284,6 +284,7 @@ static void kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags);
 void panic_spin_forever(void) __dead2;
 void panic_stackshot_release_lock(void);
 extern void PE_panic_hook(const char*);
+extern void vc_panic_takeover(void);
 extern int sync_internal(void);
 
 #define NESTEDDEBUGGERENTRYMAX 5
@@ -371,6 +372,9 @@ uuid_string_t auxkc_uuid_string;
 static boolean_t debugger_is_panic = TRUE;
 
 TUNABLE(unsigned int, debug_boot_arg, "debug", 0);
+// PureDarwin: a new system on its first start restarts after a panic, so the previous one comes back by itself.
+// Cleared through kern.pd_trial when it came up
+TUNABLE_WRITEABLE(unsigned int, pd_trial, "pd_trial", 0);
 
 TUNABLE_DEV_WRITEABLE(unsigned int, verbose_panic_flow_logging, "verbose_panic_flow_logging", 0);
 
@@ -1484,6 +1488,13 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
 		PEHaltRestartInternal(kPEPanicBegin, panic_details);
 
 		/*
+		 * PD: a drm driver that took the display registered its scanout, the panic text goes
+		 * there. Here and not in PE_panic_hook, a Debugger() call that resumes must leave the
+		 * compositor's screen alone.
+		 */
+		vc_panic_takeover();
+
+		/*
 		 * Set the begin pointer in the panic log structure. We key off of this
 		 * static variable rather than contents from the panic header itself in case someone
 		 * has stomped over the panic_info structure. Also initializes the header magic.
@@ -1653,7 +1664,7 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
 		PEHaltRestart(kPEPanicDiagnosticsDone);
 	}
 
-	if (debug_boot_arg & DB_REBOOT_ALWAYS) {
+	if ((debug_boot_arg & DB_REBOOT_ALWAYS) || pd_trial) {
 		kdp_machine_reboot_type(kPEPanicRestartCPU, debugger_panic_options);
 	}
 

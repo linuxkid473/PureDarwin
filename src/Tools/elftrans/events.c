@@ -18,7 +18,7 @@
 #include <unistd.h>
 #include "elftrans.h"
 
-// PDEventFD's setup ioctl, matching src/Kernel/Extensions/PDEventFD/PDEventFD.h
+// PDEventFD's setup ioctl, matching src/Kernel/Extensions/Core/PDEventFD/PDEventFD.h
 typedef struct {
     uint64_t initial;
     uint32_t flags, pad;
@@ -34,11 +34,19 @@ typedef struct {
 #define EPOLLONESHOT (1u << 30)
 #define EPOLLET (1u << 31)
 
-// Linux's struct epoll_event is packed on x86-64: 12 bytes
+// Linux's struct epoll_event is packed on x86-64 (12 bytes), naturally aligned on AArch64 (16 bytes)
+#ifdef ELFTRANS_GUEST_ARM64
+typedef struct {
+    uint32_t events;
+    uint32_t pad;
+    uint64_t data;
+} LinuxEpollEvent;
+#else
 typedef struct __attribute__((packed)) {
     uint32_t events;
     uint64_t data;
 } LinuxEpollEvent;
+#endif
 
 enum { SPECIAL_NONE, SPECIAL_EPOLL, SPECIAL_EVENT, SPECIAL_TIMER, SPECIAL_SIGNAL };
 

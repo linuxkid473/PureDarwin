@@ -1,10 +1,10 @@
 { stdenv, lib, darwinCrossToolchain, nativeLd, appleSdk, libSystem, iokit, corefoundation, ldid
 , openssl, clang
 
-, src ? ../../../src/Userspace/fingerprintd
-, accountsSrc ? ../../../src/Userspace/loginwindow
-, controlVaultKextHeaders ? ../../../src/Kernel/Extensions/PDControlVault
-, testSrc ? ../../../tests/fingerprintd
+, src ? ../../../src/Userspace/Daemons/fingerprintd
+, accountsSrc ? ../../../src/Userspace/Argon/loginwindow
+, controlVaultKextHeaders ? ../../../src/Kernel/Extensions/Input/PDControlVault
+, testSrc ? ../../../src/Tests/fingerprintd
 , cryptoHeaders ? ../../../src/Libraries/CommonCrypto/include
 , targetTriple ? "x86_64-apple-darwin20.4" }:
 

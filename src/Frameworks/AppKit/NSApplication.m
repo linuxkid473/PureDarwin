@@ -76,10 +76,12 @@ extern void _dispatch_main_queue_callback_4CF(void *);
 +(NSEvent *)keyEventWithType:(NSEventType)type location:(NSPoint)location modifierFlags:(unsigned)modifierFlags window:(NSWindow *)window characters:(NSString *)characters charactersIgnoringModifiers:(NSString *)charactersIgnoringModifiers isARepeat:(BOOL)isARepeat keyCode:(unsigned short)keyCode; // AppKit/NSEvent.subproj/NSEvent.m
 -(void)machServiceLoop:(id)object; // AppKit/NSApplication.m
 -(void)processStateUpdate:(struct wsRPCWindow *)data; // AppKit/NSWindow.m
+-(void)_showForActivation; // AppKit/NSWindow.m
+-(NSUInteger)_miniaturizeCount; // AppKit/NSWindow.m
 @end
 
 @interface NSApplication (PDMenuClientMain)
-- (void)_activateApplicationFromDock;
+- (void)_reopen;
 - (void)_activateMenuItemAtPath:(NSArray *)indexPath forWindow:(NSNumber *)windowId;
 @end
 
@@ -304,6 +306,16 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
     return nil;
 }
 
+// when the button moved and not when it was read, clicks read together after a stall are not a double click
+static NSTimeInterval buttonTime(const struct mach_event *event) {
+    struct timespec ts;
+
+    if(event->time != 0)
+        return event->time/1e3;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec/1e9;
+}
+
 -(void)machServiceLoop:(id)object {
     //NSLog(@"starting mach service loop");
 #if defined(__EMSCRIPTEN__)
@@ -318,7 +330,6 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
     unsigned clickCount = 0;
     unsigned rightClickCount = 0;
 #endif
-    struct timespec ts;
 
     while(1) {
         ReceiveMessage msg = {0};
@@ -458,14 +469,13 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
                                                       clickCount:0
                                                       deltaX:me.dx
                                                       deltaY:me.dy];
-                                    [_display postEvent:e atStart:NO];
+                                    [_display _postMouseMotion:e];
                                     break;
                                 }
                                 case NSLeftMouseDown:
                                 case NSLeftMouseUp: {
                                     // a press soon after the previous one continues the click sequence
-                                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                                    NSTimeInterval now = ts.tv_sec + ts.tv_nsec/1e9;
+                                    NSTimeInterval now = buttonTime(&me);
                                     if(me.code == NSLeftMouseDown) {
                                         clickCount = (now - lastClickTime > [_display doubleClickInterval]) ? 1 : clickCount + 1;
                                         lastClickTime = now;
@@ -489,14 +499,13 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
                                                   clickCount:0
                                                       deltaX:me.dx
                                                       deltaY:me.dy];
-                                    [_display postEvent:e atStart:NO];
+                                    [_display _postMouseMotion:e];
                                     break;
                                 }
                                 case NSRightMouseDown:
                                 case NSRightMouseUp: {
                                     // a press soon after the previous one continues the click sequence
-                                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                                    NSTimeInterval now = ts.tv_sec + ts.tv_nsec/1e9;
+                                    NSTimeInterval now = buttonTime(&me);
                                     if(me.code == NSRightMouseDown) {
                                         rightClickCount = (now - lastRightClickTime > [_display doubleClickInterval]) ? 1 : rightClickCount + 1;
                                         lastRightClickTime = now;
@@ -520,7 +529,7 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
                                                   clickCount:0
                                                       deltaX:me.dx
                                                       deltaY:me.dy];
-                                    [_display postEvent:e atStart:NO];
+                                    [_display _postMouseMotion:e];
                                     break;
                                 }
                                 case NSOtherMouseDown:
@@ -533,7 +542,7 @@ static NSMenuItem *itemWithMenuNumber(NSMenu *root, int number, int *next) {
                                                   clickCount:me.code == NSOtherMouseDragged ? 0 : 1
                                                       deltaX:me.dx
                                                       deltaY:me.dy];
-                                    [_display postEvent:e atStart:NO];
+                                    [_display _postMouseMotion:e];
                                     break;
                                 }
                                 case NSScrollWheel: {
@@ -1480,31 +1489,56 @@ static void pdRunOnMain(void (^work)(void))
 
 - (oneway void)activateApplicationFromDock
 {
-    pdRunOnMain(^{ [self _activateApplicationFromDock]; });
+    pdRunOnMain(^{ [self _reopen]; });
 }
 
-- (void)_activateApplicationFromDock
+// a window the Dock brings back: not a panel, Finder's desktop below the others or a menu above them
+static BOOL pdIsAppWindow(NSWindow *window)
 {
-    NSWindow *front = [self mainWindow];
+    return ![window isKindOfClass:[NSPanel class]] && [window windowNumber] != 0 &&
+           [window level] >= NSNormalWindowLevel && [window level] < NSMainMenuWindowLevel;
+}
 
-    if (front == nil || ![front isVisible]) {
-        front = nil;
-        for (NSWindow *window in _windows) {
-            if (![window isKindOfClass:[NSPanel class]] && [window windowNumber] != 0 &&
-                ([window isVisible] || [window isMiniaturized])) {
-                front = window;
-                break;
-            }
-        }
+- (void)_raiseWindow:(NSWindow *)window
+{
+    [window orderFront:nil];
+    if (!_windowServerActivateWindow((int)[window windowNumber]))
+        NSLog(@"NSApplication: the compositor cannot bring window %ld forward", (long)[window windowNumber]);
+}
+
+// every window comes forward in the order it has in the app, the last used one that is not a panel ends up in front
+// with the keyboard. Floating panels follow their app's windows in the compositor
+- (BOOL)_raiseVisibleWindows
+{
+    NSWindow *front = nil, *last = nil;
+
+    for (NSNumber *number in [[[_orderedWindows copy] autorelease] reverseObjectEnumerator]) {
+        NSWindow *window = [self windowWithWindowNumber:[number integerValue]];
+        BOOL panel = [window isKindOfClass:[NSPanel class]] && [window level] == NSNormalWindowLevel;
+
+        if (![window isVisible] || (!panel && !pdIsAppWindow(window)))
+            continue;
+        [self _raiseWindow:window];
+        last = window;
+        if (!panel)
+            front = window;
     }
-    [self activateIgnoringOtherApps:YES];
-    if (front == nil)
-        return;
-    if ([front isMiniaturized])
-        [front deminiaturize:nil];
-    [front orderFront:nil];
-    if (!_windowServerActivateWindow((int)[front windowNumber]))
-        NSLog(@"NSApplication: the compositor cannot bring window %ld forward", (long)[front windowNumber]);
+    if (front != last && front != nil)
+        [self _raiseWindow:front];
+    return front != nil;
+}
+
+- (BOOL)_restoreLastMiniaturizedWindow
+{
+    NSWindow *last = nil;
+
+    for (NSWindow *window in _windows)
+        if (pdIsAppWindow(window) && [window isMiniaturized] && [window _miniaturizeCount] >= [last _miniaturizeCount])
+            last = window;
+    [last deminiaturize:nil];
+    if (last != nil)
+        [self _raiseWindow:last];
+    return last != nil;
 }
 
 - (bycopy id)validateMenuStateForWindow:(NSNumber *)windowId
@@ -2732,9 +2766,14 @@ typedef void (*endfunction_t)(id, SEL, id, NSInteger, void *);
    NSBeep();
 }
 
+// the windows as they were ordered when the app was hidden, hiding takes them out of _orderedWindows
+static NSArray *orderBeforeHiding;
+
 -(void)hide:sender {//deactivates the application and hides all windows
     if (!_isHidden)
     {
+        [orderBeforeHiding release];
+        orderBeforeHiding=[_orderedWindows copy];
         [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationWillHideNotification object:self];
         [_windows makeObjectsPerformSelector:@selector(_forcedHideForDeactivation)];//do no use orderOut here ist causes the application to quit if no window is visible
         [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationDidHideNotification object:self];
@@ -2805,16 +2844,7 @@ static const char *kQuitNotification="org.puredarwin.appkit.quit";
 
 -(void)unhide:sender
 {
-
-    if (_isHidden)
-    {
-        [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationWillUnhideNotification object:self];
-        [_windows makeObjectsPerformSelector:@selector(_showForActivation)];//only shows previously hidden windows
-        [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationDidUnhideNotification object:self];
-    }
-    _isHidden=NO;
-    //[self activateIgnoringOtherApps:NO]
-
+    [self unhideWithoutActivation];
 }
 
 -(void)unhideAllApplications:sender {
@@ -2827,6 +2857,10 @@ static const char *kQuitNotification="org.puredarwin.appkit.quit";
     {
 
         [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationWillUnhideNotification object:self];
+        for(NSNumber *number in [orderBeforeHiding reverseObjectEnumerator])
+            [[self windowWithWindowNumber:[number integerValue]] _showForActivation];
+        [orderBeforeHiding release];
+        orderBeforeHiding=nil;
         [_windows makeObjectsPerformSelector:@selector(_showForActivation)];//only shows previously hidden windows
         [[NSNotificationCenter defaultCenter]postNotificationName:NSApplicationDidUnhideNotification object:self];
     }
@@ -3105,30 +3139,23 @@ standardAboutPanel] retain];
     }
 }
 
-//private method called when the application is reopened
+// a click on the Dock tile or a launch of the running app. Activating shows and raises its windows, the delegate
+// decides about the rest
 -(void)_reopen {
-    BOOL doReopen=YES;
-    BOOL visible=NO;
+    BOOL visible;
 
-    if(!_isHidden) {
-        for(NSWindow *window in _windows) {
-            if([window isVisible] && ![window isMiniaturized] && ![window isKindOfClass:[NSPanel class]]) {
-                visible=YES;
-                break;
-            }
-        }
-    }
-    [self activateIgnoringOtherApps:YES];
-    if ([_delegate respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)])
-        doReopen=[_delegate applicationShouldHandleReopen:self hasVisibleWindows:visible];
-    if(!doReopen)
-        return;
     if(_isHidden)
         [self unhide:nil];
-    if(visible)
+    [self activateIgnoringOtherApps:YES];
+    visible=[self _raiseVisibleWindows];
+    if([_delegate respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)] &&
+       ![_delegate applicationShouldHandleReopen:self hasVisibleWindows:visible])
+        return;
+    // the delegate may have opened a window itself
+    if(visible || [self _raiseVisibleWindows] || [self _restoreLastMiniaturizedWindow])
         return;
 
-    // no window on screen, so the app gets the untitled window it opens at launch
+    // no window at all, so the app gets the untitled window it opens at launch
     id types=[[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleDocumentTypes"];
     [self _openUntitledFile:[types count] > 0 ? [NSDocumentController sharedDocumentController] : nil];
 }

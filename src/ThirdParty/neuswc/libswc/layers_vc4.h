@@ -282,12 +282,13 @@ layer_shadow(const struct compositor_view *view, int32_t x, int32_t y)
 {
 	const struct swc_rectangle *g = &view->base.geometry;
 	/* the shadow falls under the title strip and the content as one window */
-	float d = layer_rounded_distance(x + 0.5f - g->x, y + 0.5f - (g->y - (int32_t)view->decor.top) - WINDOW_SHADOW_OFFSET,
+	float blur = window_style_byte(8, WINDOW_SHADOW_BLUR), offset = window_style_byte(16, WINDOW_SHADOW_OFFSET);
+	float d = layer_rounded_distance(x + 0.5f - g->x, y + 0.5f - (g->y - (int32_t)view->decor.top) - offset,
 	                                 g->width, g->height + view->decor.top, view->corner_radius);
-	float t = (d + WINDOW_SHADOW_BLUR / 2.0f) / WINDOW_SHADOW_BLUR;
+	float t = (d + blur / 2.0f) / blur;
 
 	t = t < 0 ? 0 : t > 1 ? 1 : t;
-	return (uint32_t)((1 - t * t * (3 - 2 * t)) * WINDOW_SHADOW_ALPHA + 0.5f);
+	return (uint32_t)((1 - t * t * (3 - 2 * t)) * window_style_byte(24, WINDOW_SHADOW_ALPHA) + 0.5f);
 }
 
 /* the shadow along one row of a window's picture: past the corners' reach it is the same all the way along, so the
@@ -302,7 +303,7 @@ static void
 layer_row_start(struct layer_row *row, const struct compositor_view *view, int32_t y)
 {
 	const struct swc_rectangle *g = &view->base.geometry;
-	int32_t reach = (int32_t)view->corner_radius + WINDOW_SHADOW_BLUR;
+	int32_t reach = (int32_t)view->corner_radius + (int32_t)window_style_byte(8, WINDOW_SHADOW_BLUR);
 
 	row->view = view;
 	row->y = y;
@@ -463,6 +464,7 @@ layer_paint(struct compositor_view *view, int32_t from, int32_t to)
 
 			wld_set_target_buffer(swc.backend->renderer, layers.scratch);
 			wld_fill_rectangle(swc.backend->renderer, 0x00000000, 0, 0, layer->w, rows);
+			repaint_shadow(&fake, view, &band);
 			repaint_view(&fake, view, &band);
 			pixman_region32_fini(&band);
 			/* the renderer draws into its own texture: read what was drawn back, rows as long as the picture's */

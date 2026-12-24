@@ -37,7 +37,8 @@ let
   targetInfo = import ../../lib/target-info.nix targetTriple;
   ffArch = if targetInfo.arch == "arm64" then "aarch64" else targetInfo.arch;
   fwDirs = [
-    "${appFrameworks}/System/Library/Frameworks"
+    # the AppKit-free half: VideoToolbox, CoreMedia and the rest FFmpeg links
+    "${appFrameworks.core or appFrameworks}/System/Library/Frameworks"
     "${corevideo}/System/Library/Frameworks"
     "${coregraphics}/System/Library/Frameworks"
     "${quartzcore}/System/Library/Frameworks"
@@ -57,7 +58,7 @@ stdenv.mkDerivation {
   # h264_pdvc: H.264 on the Raspberry Pi's VideoCore IV through /dev/pdvchiq. Built on arm64 only
   postPatch = lib.optionalString (ffArch == "aarch64") ''
     cp ${./patches/ffmpeg-pdvcdec.c} libavcodec/pdvcdec.c
-    cp ${../../../src/Kernel/Extensions/PDBcm2835VCHIQ/pd_vchiq.h} libavcodec/pd_vchiq.h
+    cp ${../../../src/Kernel/Extensions/Platform/PDBcm2835VCHIQ/pd_vchiq.h} libavcodec/pd_vchiq.h
     substituteInPlace libavcodec/allcodecs.c --replace-fail \
       'extern const FFCodec ff_h264_mmal_decoder;' 'extern const FFCodec ff_h264_mmal_decoder;
     extern const FFCodec ff_h264_pdvc_decoder;'

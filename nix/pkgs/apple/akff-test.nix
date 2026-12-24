@@ -2,7 +2,7 @@
 { stdenv, lib, darwinCrossToolchain, nativeLd, appleSdk, libSystem
 , corefoundation, foundation, libobjc, appkit, carbon, onyx2d, coretext, quartzcore
 , coregraphics, applicationservices, coreservices, windowserver, openglFramework, mesa
-, src ? ../../../tests/appkit-ff
+, src ? ../../../src/Tests/appkit-ff
 , targetTriple ? "x86_64-apple-darwin20.4" }:
 
 # checks for the AppKit and Carbon API the official Firefox calls
@@ -33,6 +33,8 @@ stdenv.mkDerivation {
       -L${foundation}/usr/lib -L${appkit}/usr/lib -L${coregraphics}/usr/lib \
       -F${appkit}/System/Library/Frameworks -F${carbon}/System/Library/Frameworks \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-dylib_file,/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox:${carbon}/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox \
+      -Wl,-dylib_file,/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices:${coreservices}/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices \
       -Wl,-platform_version,macos,26.5,26.5 \
       akff.o -framework Carbon -lAppKit -lCoreGraphics -lFoundation -lCoreFoundation -lobjc -lSystem -o akff
     $cc -isysroot $SDK -mmacosx-version-min=26.5 -D_DARWIN_C_SOURCE -O1 \
@@ -50,6 +52,8 @@ stdenv.mkDerivation {
       -L${foundation}/usr/lib -L${appkit}/usr/lib -L${coregraphics}/usr/lib \
       -F${appkit}/System/Library/Frameworks -F${carbon}/System/Library/Frameworks \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-dylib_file,/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox:${carbon}/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox \
+      -Wl,-dylib_file,/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices:${coreservices}/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices \
       -Wl,-platform_version,macos,26.5,26.5 \
       akff2.o -framework Carbon -lAppKit -lCoreGraphics -lFoundation -lCoreFoundation -lobjc -lSystem -o akff2
     runHook postBuild

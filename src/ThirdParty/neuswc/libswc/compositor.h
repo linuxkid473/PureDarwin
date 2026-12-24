@@ -62,6 +62,8 @@ void
 compositor_finalize(void);
 void
 compositor_damage_all(void);
+void
+compositor_schedule_present(void);
 
 // how app windows are drawn, matching macOS's window shape and shadow
 #define WINDOW_CORNER_RADIUS 8
@@ -97,6 +99,8 @@ struct compositor_view {
 	// app windows get rounded corners and a drop shadow drawn around them, like macOS
 	uint32_t corner_radius;
 	uint32_t shadow;
+	// set once the running repaint has drawn the shadow
+	bool shadow_drawn;
 
 	/* Global stacking layer for this view */
 	uint32_t stack_layer;
@@ -191,6 +195,8 @@ compositor_render_to_shm(struct screen *screen);
 
 void
 raise_window(struct compositor_view *view);
+void
+cascade_position(struct compositor_view *view, int32_t *x, int32_t *y);
 void
 raise_window_top(struct compositor_view *view);
 

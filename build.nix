@@ -52,6 +52,8 @@
 , installLibSystem ? false
 , installBaseSystem ? false
 , prebuiltLibSystem ? null
+# configure src/Libraries with only libSystem's header targets, linking prebuiltLibSystem
+, libSystemHeadersOnly ? false
 , xnuKernelConfig ? "RELEASE"
 , xorgDriverIncludes ? null
 , extraCmakeFlags ? [ ]
@@ -222,6 +224,7 @@ EOF
       -DPUREDARWIN_TCC_SOURCE=${tinycc.src} \
       ${lib.optionalString (xorgDriverIncludes != null) "-DPUREDARWIN_XORG_INCLUDE_DIRS=${lib.escapeShellArg (lib.concatStringsSep ";" xorgDriverIncludes)}"} \
       ${lib.optionalString (prebuiltLibSystem != null) "-DPUREDARWIN_PREBUILT_LIBSYSTEM_ROOT=${prebuiltLibSystem}"} \
+      ${lib.optionalString libSystemHeadersOnly "-DPUREDARWIN_LIBSYSTEM_HEADERS_ONLY=ON"} \
       ${lib.optionalString (corecryptoSrc != null) "-DPD_CORECRYPTO_DIR=${corecryptoSrc}"} \
       ${lib.optionalString (installKernel || installKexts) ''"-DCMAKE_MODULE_LINKER_FLAGS=-Wl,-oso_prefix,$PWD/"''} \
       ${lib.concatStringsSep " \\\n      " extraCmakeFlags}
@@ -290,11 +293,11 @@ EOF
     cmake --install build-nix --component BaseSystem --prefix $out
   '' + lib.optionalString (installUserland && enableTcc) ''
     mkdir -p $out/bin $out/usr/lib/tcc/include
-    cp build-nix/src/Userspace/tcc/build/tcc $out/bin/
-    cp build-nix/src/Userspace/tcc/build-native/x86_64-osx-libtcc1.a $out/usr/lib/tcc/libtcc1.a
-    cp build-nix/src/Userspace/tcc/src/include/*.h $out/usr/lib/tcc/include/
-    if [ -f build-nix/src/Userspace/tcc/build-native/runmain.o ]; then
-      cp build-nix/src/Userspace/tcc/build-native/runmain.o $out/usr/lib/tcc/
+    cp build-nix/src/Userspace/CLI/Dev/tcc/build/tcc $out/bin/
+    cp build-nix/src/Userspace/CLI/Dev/tcc/build-native/x86_64-osx-libtcc1.a $out/usr/lib/tcc/libtcc1.a
+    cp build-nix/src/Userspace/CLI/Dev/tcc/src/include/*.h $out/usr/lib/tcc/include/
+    if [ -f build-nix/src/Userspace/CLI/Dev/tcc/build-native/runmain.o ]; then
+      cp build-nix/src/Userspace/CLI/Dev/tcc/build-native/runmain.o $out/usr/lib/tcc/
     fi
   '' + lib.optionalString installKernel ''
     cp -R build-nix/src/Kernel/xnu/xnu/. $out/

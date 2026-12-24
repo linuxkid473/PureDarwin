@@ -94,6 +94,7 @@
 #include <kern/kern_types.h>
 #include <kern/kalloc.h>
 #include <kern/debug.h>
+#include <kern/spl.h>
 #include <kern/thread_call.h>
 
 #include <vm/pmap.h>
@@ -122,6 +123,16 @@ void noroot_icon_test(void);
 
 extern int       disableConsoleOutput;
 static boolean_t gc_enabled     = FALSE;
+// PD: set once a panic moved the console onto a drm scanout, see vc_panic_takeover
+static boolean_t gc_panic_console = FALSE;
+/*
+ * PD: after the backtrace the panic report goes on with the kexts in it, process, boot args, versions, uptime, zone
+ * and compressor info, the kext list and stackshot notes. On a screen that pushes the panic message
+ * and backtrace out of view, so the screen stops there unless the boot-arg pd_panic_full=1 is set.
+ * Serial and the panic log still get everything.
+ */
+static boolean_t gc_panic_muted = FALSE;
+static uint32_t gc_panic_full = 0;
 static boolean_t gc_initialized = FALSE;
 static boolean_t vm_initialized = FALSE;
 
@@ -303,7 +314,8 @@ static void
 gc_clear_screen(unsigned int xx, unsigned int yy, int top, unsigned int bottom,
     int which)
 {
-	if (!gc_buffer_size) {
+	// the panic console has no text buffer, it clears the pixels alone
+	if (!gc_buffer_size && !gc_panic_console) {
 		return;
 	}
 
@@ -347,6 +359,7 @@ gc_enable( boolean_t enable )
 	uint32_t buffer_columns = 0;
 	uint32_t buffer_rows = 0;
 	uint32_t buffer_size = 0;
+	spl_t s;
 
 	if (enable == FALSE) {
 		/* Only disable console output if it goes solely to the graphics
@@ -363,6 +376,7 @@ gc_enable( boolean_t enable )
 		gc_ops.enable(FALSE);
 	}
 
+	s = splhigh();
 	VCPUTC_LOCK_LOCK();
 
 	if (gc_buffer_size) {
@@ -383,6 +397,7 @@ gc_enable( boolean_t enable )
 		gc_buffer_size       = 0;
 
 		VCPUTC_LOCK_UNLOCK();
+		splx( s );
 
 		kfree_data(buffer_attributes, buffer_size);
 		kfree_data(buffer_characters, buffer_size);
@@ -390,6 +405,7 @@ gc_enable( boolean_t enable )
 		kfree_data(buffer_tab_stops, buffer_columns);
 	} else {
 		VCPUTC_LOCK_UNLOCK();
+		splx( s );
 	}
 
 	if (enable) {
@@ -429,6 +445,7 @@ gc_enable( boolean_t enable )
 			}
 		}
 
+		s = splhigh();
 		VCPUTC_LOCK_LOCK();
 
 		gc_buffer_attributes = buffer_attributes;
@@ -442,6 +459,7 @@ gc_enable( boolean_t enable )
 		gc_reset_screen();
 
 		VCPUTC_LOCK_UNLOCK();
+		splx( s );
 
 		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
 		gc_ops.show_cursor(gc_x, gc_y);
@@ -1111,7 +1129,8 @@ gc_scroll_down(int num, unsigned int top, unsigned int bottom)
 static void
 gc_scroll_up(int num, unsigned int top, unsigned int bottom)
 {
-	if (!gc_buffer_size) {
+	// the panic console has no text buffer, it can not allocate one, so it scrolls the pixels
+	if (!gc_buffer_size && !gc_panic_console) {
 		return;
 	}
 
@@ -1235,10 +1254,13 @@ gc_update_color(int color, boolean_t fore)
 
 extern void serial_putc(char);
 
-void
-vcputc_options(char c, __unused bool poll)
+// draws without the uart mirror, for text the uart already printed
+static void
+vc_draw_char(char c)
 {
-	if (gc_initialized && gc_enabled) {
+	if (gc_initialized && gc_enabled && !gc_panic_muted) {
+	    spl_t s;
+	    s = splhigh();
 		VCPUTC_LOCK_LOCK();
 		if (gc_enabled) {
 			gc_hide_cursor(gc_x, gc_y);
@@ -1249,7 +1271,14 @@ vcputc_options(char c, __unused bool poll)
 		abandon_preemption_disable_measurement();
 #endif /* SCHED_HYGIENE_DEBUG */
 		VCPUTC_LOCK_UNLOCK();
+		splx(s);
 	}
+}
+
+void
+vcputc_options(char c, __unused bool poll)
+{
+	vc_draw_char(c);
 
 	/*
 	 * PD: video is the active console whenever this runs (cons_ops only
@@ -1667,6 +1696,7 @@ vc_render_font(short newdepth)
 	unsigned char *rendered_font;
 	unsigned int rendered_font_size;
 	int rendered_char_size;
+	spl_t s;
 
 	if (vm_initialized == FALSE) {
 		return; /* nothing to do */
@@ -1675,6 +1705,7 @@ vc_render_font(short newdepth)
 		return; /* nothing to do */
 	}
 
+	s = splhigh();
 	VCPUTC_LOCK_LOCK();
 
 	rendered_font      = vc_rendered_font;
@@ -1686,6 +1717,7 @@ vc_render_font(short newdepth)
 	vc_rendered_char_size = 0;
 
 	VCPUTC_LOCK_UNLOCK();
+	splx(s);
 
 	kfree_data(rendered_font, rendered_font_size);
 
@@ -1705,6 +1737,7 @@ vc_render_font(short newdepth)
 
 	olddepth = newdepth;
 
+	s = splhigh();
 	VCPUTC_LOCK_LOCK();
 
 	vc_rendered_font      = rendered_font;
@@ -1712,12 +1745,16 @@ vc_render_font(short newdepth)
 	vc_rendered_char_size = rendered_char_size;
 
 	VCPUTC_LOCK_UNLOCK();
+	splx(s);
 }
 
 static void
 vc_enable(boolean_t enable)
 {
-	vc_render_font(enable ? vinfo.v_depth : 0);
+	// PD: disabling keeps the rendered font, the panic console needs it and can not allocate
+	if (enable) {
+		vc_render_font(vinfo.v_depth);
+	}
 }
 
 static void
@@ -2491,6 +2528,7 @@ vc_progress_initialize( vc_progress_element * desc,
 void
 vc_progress_set(boolean_t enable, uint32_t vc_delay)
 {
+	spl_t            s;
 	void             *saveBuf = NULL;
 	vm_size_t        saveLen = 0;
 	unsigned int     count;
@@ -2518,6 +2556,7 @@ vc_progress_set(boolean_t enable, uint32_t vc_delay)
 			internal_enable_progressmeter(kProgressMeterKernel);
 		}
 
+		s = splhigh();
 		simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 		if (vc_progress_enable != enable) {
@@ -2534,6 +2573,7 @@ vc_progress_set(boolean_t enable, uint32_t vc_delay)
 		}
 
 		simple_unlock(&vc_progress_lock);
+		splx(s);
 
 		if (!enable) {
 			internal_enable_progressmeter(kProgressMeterOff);
@@ -2586,6 +2626,7 @@ vc_progress_set(boolean_t enable, uint32_t vc_delay)
 		}
 	}
 
+	s = splhigh();
 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 	if (vc_progress_enable != enable) {
@@ -2616,6 +2657,7 @@ vc_progress_set(boolean_t enable, uint32_t vc_delay)
 	}
 
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 
 	kfree_data(saveBuf, saveLen);
 }
@@ -2639,8 +2681,10 @@ vc_progressmeter_range(uint32_t pos)
 static void
 vc_progressmeter_task(__unused void *arg0, __unused void *arg)
 {
+	spl_t    s;
 	uint64_t interval;
 
+	s = splhigh();
 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 	if (kProgressMeterKernel == vc_progressmeter_enable) {
 		uint32_t pos = (vc_progressmeter_count >> 13);
@@ -2657,6 +2701,7 @@ vc_progressmeter_task(__unused void *arg0, __unused void *arg)
 		}
 	}
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 }
 
 void
@@ -2670,10 +2715,12 @@ vc_progress_setdiskspeed(uint32_t speed)
 static void
 vc_progress_task(__unused void *arg0, __unused void *arg)
 {
+	spl_t     s;
 	int       x, y, width, height;
 	uint64_t  x_pos, y_pos;
 	const unsigned char * data;
 
+	s = splhigh();
 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 	if (vc_progress_enable) {
@@ -2751,6 +2798,7 @@ vc_progress_task(__unused void *arg0, __unused void *arg)
 #endif /* SCHED_HYGIENE_DEBUG */
 
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 }
 
 /*
@@ -2778,6 +2826,9 @@ static boolean_t    lastVideoMapKmap = FALSE;
 static void
 gc_pause( boolean_t pause, boolean_t graphics_now )
 {
+	spl_t s;
+
+	s = splhigh();
 	VCPUTC_LOCK_LOCK();
 
 	/* Same serial-mirror consideration as gc_enable(). */
@@ -2806,6 +2857,7 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
 	}
 
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 }
 
 static void
@@ -2820,6 +2872,118 @@ vc_initialize(__unused struct vc_info * vinfo_p)
 	} else if (!vc_uiscale) {
 		vc_uiscale = 1;
 	}
+}
+
+/*
+ * PD: once a drm driver lights a display the firmware framebuffer is no longer on screen and
+ * the console is paused, so a panic only reached serial. The driver registers its scanout here,
+ * mapped ahead of time, and the panic path moves the console onto it. Nothing here may allocate
+ * or take a lock, the panicking cpu may hold any of them.
+ */
+static struct {
+	volatile vm_offset_t base;      // kernel va of the scanout, 0 when none is registered
+	uint32_t width;
+	uint32_t height;
+	uint32_t rowbytes;
+	uint32_t depth;
+} vc_panic_fb;
+
+void vc_panic_console_set(vm_offset_t base, uint32_t width, uint32_t height, uint32_t rowbytes,
+    uint32_t depth);
+void vc_panic_takeover(void);
+void vc_panic_screen_trim(void);
+
+// base 0 forgets the scanout. Callers serialise among themselves, the panic side only reads
+void
+vc_panic_console_set(vm_offset_t base, uint32_t width, uint32_t height, uint32_t rowbytes,
+    uint32_t depth)
+{
+	// clear the base first so a panic in between sees no scanout rather than a torn one
+	vc_panic_fb.base = 0;
+	__compiler_barrier();
+	if (base == 0 || depth != 32 || width < ISO_CHAR_WIDTH || height < ISO_CHAR_HEIGHT ||
+	    rowbytes < width * 4) {
+		return;
+	}
+	vc_panic_fb.width = width;
+	vc_panic_fb.height = height;
+	vc_panic_fb.rowbytes = rowbytes;
+	vc_panic_fb.depth = depth;
+	__compiler_barrier();
+	vc_panic_fb.base = base;
+}
+
+// called once from debugger_collect_diagnostics when a panic begins, before its text is printed
+void
+vc_panic_takeover(void)
+{
+	vm_offset_t base = vc_panic_fb.base;
+
+	// the font must already be rendered for 32 bit pixels
+	if (base == 0 || gc_panic_console || !gc_initialized || vc_rendered_font == NULL ||
+	    vc_rendered_char_size != ISO_CHAR_HEIGHT * ISO_CHAR_WIDTH * 4) {
+		return;
+	}
+	gc_panic_console = TRUE;
+	// the spinner would draw over the text, its lock is not safe to take here
+	vc_progress_enable = FALSE;
+
+	vinfo.v_width = vc_panic_fb.width;
+	vinfo.v_height = vc_panic_fb.height;
+	vinfo.v_rowbytes = vc_panic_fb.rowbytes;
+	vinfo.v_depth = vc_panic_fb.depth;
+	vinfo.v_baseaddr = base;
+	vinfo.v_physaddr = 0;
+	vinfo.v_rotate = 0;
+	vinfo.v_scale = kPEScaleFactor1x;
+
+	gc_ops.initialize   = vc_initialize;
+	gc_ops.enable       = vc_enable;
+	gc_ops.paint_char   = vc_paint_char;
+	gc_ops.scroll_down  = vc_scroll_down;
+	gc_ops.scroll_up    = vc_scroll_up;
+	gc_ops.clear_screen = vc_clear_screen;
+	gc_ops.hide_cursor  = vc_reverse_cursor;
+	gc_ops.show_cursor  = vc_reverse_cursor;
+	gc_ops.update_color = vc_update_color;
+	gc_ops.initialize(&vinfo);
+
+	// the old text buffer has the firmware console's size, leak it rather than free it here
+	gc_buffer_attributes = NULL;
+	gc_buffer_characters = NULL;
+	gc_buffer_colorcodes = NULL;
+	gc_buffer_tab_stops = NULL;
+	gc_buffer_columns = 0;
+	gc_buffer_rows = 0;
+	gc_buffer_size = 0;
+
+	gc_reset_vt100();
+	gc_x = gc_y = 0;
+	gc_ops.clear_screen(0, 0, 0, vinfo.v_rows, 2);
+	gc_enabled = TRUE;
+	disableConsoleOutput = FALSE;
+	// serial=3 leaves the console on the uart, vcputc mirrors to it anyway
+	(void)switch_to_video_console();
+}
+
+// called by the panic report once the backtrace is out, the rest stays off the screen
+void
+vc_panic_screen_trim(void)
+{
+	static const char hint[] =
+	    "\n(full panic report on serial and in the panic log, boot with pd_panic_full=1 to show it here)\n";
+
+	if (gc_panic_full || gc_panic_muted) {
+		return;
+	}
+	if (gc_initialized && gc_enabled) {
+		for (const char *c = hint; *c != '\0'; c++) {
+			gc_hide_cursor(gc_x, gc_y);
+			gc_putchar(*c);
+			gc_show_cursor(gc_x, gc_y);
+		}
+	}
+	gc_panic_muted = TRUE;
 }
 
 void
@@ -3070,6 +3234,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
 #if defined(__x86_64__)
 	case kPERefreshBootGraphics:
 	{
+		spl_t     s;
 		boolean_t save;
 
 		if (kBootArgsFlagBlack & ((boot_args *) PE_state.bootArgs)->flags) {
@@ -3081,12 +3246,14 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
 
 		internal_enable_progressmeter(kProgressMeterKernel);
 
+		s = splhigh();
 		simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 		vc_progressmeter_drawn = 0;
 		internal_set_progressmeter(vc_progressmeter_range(vc_progressmeter_count >> 13));
 
 		simple_unlock(&vc_progress_lock);
+		splx(s);
 
 		internal_enable_progressmeter(kProgressMeterOff);
 		vc_progress_white = save;
@@ -3101,6 +3268,8 @@ void
 vcattach(void)
 {
 	vm_initialized = TRUE;
+	// read now, the panic path should not parse boot-args
+	PE_parse_boot_argn("pd_panic_full", &gc_panic_full, sizeof(gc_panic_full));
 
 #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;
@@ -3138,10 +3307,11 @@ vcattach(void)
 				continue;
 			}
 
-			vcputc( msgbufp->msg_bufc[index] );
+			// the log so far, the uart already has it
+			vc_draw_char( msgbufp->msg_bufc[index] );
 
 			if (msgbufp->msg_bufc[index] == '\n') {
-				vcputc( '\r' );
+				vc_draw_char( '\r' );
 			}
 		}
 	}
@@ -3235,6 +3405,7 @@ extern void IORecordProgressBackbuffer(void * buffer, size_t size, uint32_t them
 static void
 internal_enable_progressmeter(int new_value)
 {
+	spl_t     s;
 	void    * new_buffer;
 	boolean_t stashBackbuffer;
 	int flags = vinfo.v_rotate;
@@ -3246,6 +3417,7 @@ internal_enable_progressmeter(int new_value)
 		    (kProgressBarHeight * vc_uiscale) * sizeof(int), Z_WAITOK);
 	}
 
+	s = splhigh();
 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 	if (kProgressMeterUser == new_value) {
@@ -3276,6 +3448,7 @@ internal_enable_progressmeter(int new_value)
 	}
 
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 
 	if (new_buffer) {
 		if (stashBackbuffer) {
@@ -3332,6 +3505,9 @@ vc_enable_progressmeter(int new_value)
 void
 vc_set_progressmeter(int new_value)
 {
+	spl_t s;
+
+	s = splhigh();
 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
 
 	if (vc_progressmeter_enable) {
@@ -3343,6 +3519,7 @@ vc_set_progressmeter(int new_value)
 	}
 
 	simple_unlock(&vc_progress_lock);
+	splx(s);
 }
 
 #endif /* defined(XNU_TARGET_OS_OSX) */

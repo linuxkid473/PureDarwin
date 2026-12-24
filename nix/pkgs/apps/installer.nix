@@ -4,9 +4,9 @@
 , coregraphics, applicationservices, coreservices, windowserver, openglFramework, mesa
 , iokit
 
-, src ? ../../../src/Userspace/Installer
-, wifiSrc ? ../../../src/Userspace/wifiutil
-, wifiHeaders ? ../../../src/Kernel/Extensions/IO80211Family
+, src ? ../../../src/Userspace/Argon/Installer
+, wifiSrc ? ../../../src/Userspace/CLI/Network/wifiutil
+, wifiHeaders ? ../../../src/Kernel/Extensions/Wireless/IO80211Family
 , cryptoHeaders ? ../../../src/Libraries/CommonCrypto/include
 , targetTriple ? "x86_64-apple-darwin20.4" }:
 

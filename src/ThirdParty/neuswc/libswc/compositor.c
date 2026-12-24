@@ -86,6 +86,8 @@ uint32_t notify_cancel(int token);
 
 #define DEFAULT_BG 0xff000000u
 
+static uint32_t window_style_byte(int shift, uint32_t fallback);
+
 static inline int32_t
 clamp_i32(int64_t v)
 {
@@ -149,6 +151,8 @@ static struct {
 	uint32_t scheduled_updates;
 
 	bool updating;
+	// compositor_damage_all() came during an update, whose end clears the damage and the schedule
+	bool damage_all_after_update;
 	struct wl_global *global;
 	bool initialized;
 
@@ -412,10 +416,69 @@ corner_region(struct compositor_view *view, pixman_region32_t *corners)
 	pixman_region32_union_rect(corners, corners, g->x + g->width - r, g->y + g->height - r, r, r);
 }
 
+// the window a view belongs to, itself unless it is a subsurface
+static struct compositor_view *
+stack_root(struct compositor_view *view)
+{
+	struct surface *surface = view->surface;
+	struct compositor_view *root;
+
+	while (surface && surface->subsurface && surface->subsurface->parent)
+		surface = surface->subsurface->parent;
+	root = surface && surface->view ? compositor_view(surface->view) : NULL;
+	return root ? root : view;
+}
+
+// a window's shadow, drawn before the lowest surface of the window so it never lands on its content
+static void
+repaint_shadow(struct target *target, struct compositor_view *view, pixman_region32_t *damage)
+{
+	const struct swc_rectangle *geom = &view->base.geometry, *target_geom = &target->view->geometry;
+	pixman_region32_t shadow, interior;
+	int32_t win_y = geom->y - (int32_t)view->decor.top;
+	uint32_t win_h = geom->height + view->decor.top;
+	uint32_t r = view->corner_radius;
+
+	// a tiny or off-screen helper window gets none, its shadow would only smudge the edge of the screen
+	if (!view->base.buffer || !view->shadow || geom->width < 32 || geom->height < 32 ||
+	    geom->y + (int32_t)geom->height <= 0)
+		return;
+
+	pixman_region32_init_with_extents(&shadow, &view->extents);
+	pixman_region32_intersect(&shadow, &shadow, damage);
+	pixman_region32_subtract(&shadow, &shadow, &view->clip);
+	// the interior is left out so a translucent window is not darkened, only the
+	// 4 corner squares stay in, a rounded window shows the shadow there
+	pixman_region32_init(&interior);
+	if (r == 0) {
+		pixman_region32_union_rect(&interior, &interior, geom->x, win_y, geom->width, win_h);
+	} else {
+		if (geom->width > 2 * r)
+			pixman_region32_union_rect(&interior, &interior, geom->x + (int32_t)r, win_y,
+			                           geom->width - 2 * r, win_h);
+		if (win_h > 2 * r)
+			pixman_region32_union_rect(&interior, &interior, geom->x, win_y + (int32_t)r,
+			                           geom->width, win_h - 2 * r);
+	}
+	pixman_region32_subtract(&shadow, &shadow, &interior);
+	pixman_region32_fini(&interior);
+	if (pixman_region32_not_empty(&shadow)) {
+		pixman_region32_translate(&shadow, -target_geom->x, -target_geom->y);
+		// the shadow falls under the title strip and the content as one window
+		wld_draw_shadow(swc.backend->renderer, &shadow, geom->x - target_geom->x,
+		                win_y - target_geom->y, geom->width, win_h, r,
+		                window_style_byte(8, WINDOW_SHADOW_BLUR),
+		                window_style_byte(16, WINDOW_SHADOW_OFFSET),
+		                window_style_byte(24, WINDOW_SHADOW_ALPHA));
+	}
+	pixman_region32_fini(&shadow);
+}
+
 static void
 repaint_view(struct target *target, struct compositor_view *view,
              pixman_region32_t *damage)
 {
+	struct compositor_view *root = stack_root(view);
 	pixman_region32_t geom_region, buffer_region, border_region, view_damage,
 	    buffer_damage, border_damage;
 	const struct swc_rectangle *geom = &view->base.geometry,
@@ -459,38 +522,6 @@ repaint_view(struct target *target, struct compositor_view *view,
 	pixman_region32_intersect(&border_damage, &view_damage, &border_region);
 	pixman_region32_intersect(&buffer_damage, &view_damage, &buffer_region);
 
-	// the shadow goes down first, the window and its rounded corners are drawn over it
-	// a tiny or off-screen helper window gets none, its shadow would only smudge the edge of the screen
-	if (view->shadow && geom->width >= 32 && geom->height >= 32 && geom->y + (int32_t)geom->height > 0) {
-		pixman_region32_t shadow;
-
-		pixman_region32_init(&shadow);
-		pixman_region32_copy(&shadow, &view_damage);
-		// none of it shows under the window's own opaque pixels
-		if (pixman_region32_not_empty(&view->surface->state.opaque)) {
-			pixman_region32_t solid, corners;
-
-			pixman_region32_init(&solid);
-			pixman_region32_copy(&solid, &view->surface->state.opaque);
-			pixman_region32_translate(&solid, buf_x, buf_y);
-			pixman_region32_intersect(&solid, &solid, &geom_region);
-			if (view->corner_radius) {
-				corner_region(view, &corners);
-				pixman_region32_subtract(&solid, &solid, &corners);
-				pixman_region32_fini(&corners);
-			}
-			pixman_region32_subtract(&shadow, &shadow, &solid);
-			pixman_region32_fini(&solid);
-		}
-		pixman_region32_translate(&shadow, -target_geom->x, -target_geom->y);
-		// the shadow falls under the title strip and the content as one window
-		wld_draw_shadow(swc.backend->renderer, &shadow, geom->x - target_geom->x,
-		                geom->y - (int32_t)view->decor.top - target_geom->y,
-		                geom->width, geom->height + view->decor.top, view->corner_radius, WINDOW_SHADOW_BLUR,
-		                WINDOW_SHADOW_OFFSET, WINDOW_SHADOW_ALPHA);
-		pixman_region32_fini(&shadow);
-	}
-
 	// what is already composited under a translucent surface's blur region is blurred before it is blended on
 	if (pixman_region32_not_empty(&view->surface->state.blur)) {
 		pixman_region32_t blur;
@@ -504,17 +535,21 @@ repaint_view(struct target *target, struct compositor_view *view,
 		pixman_region32_fini(&blur);
 	}
 
-	// a rounded window's corners blend through its shape, the rest takes the usual path
-	if (view->corner_radius && pixman_region32_not_empty(&buffer_damage)) {
+	// a rounded window's corners blend through its shape, also where a subsurface reaches them
+	if (root->corner_radius && pixman_region32_not_empty(&buffer_damage)) {
 		pixman_region32_t corners;
 
-		corner_region(view, &corners);
+		corner_region(root, &corners);
 		pixman_region32_intersect(&corners, &corners, &buffer_damage);
 		pixman_region32_subtract(&buffer_damage, &buffer_damage, &corners);
 		if (pixman_region32_not_empty(&corners)) {
 			pixman_region32_translate(&corners, -buf_x, -buf_y);
 			wld_blend_region_rounded(swc.backend->renderer, view->buffer, buf_x - target_geom->x,
-			                         buf_y - target_geom->y, &corners, view->corner_radius);
+			                         buf_y - target_geom->y, &corners,
+			                         root->base.geometry.x - target_geom->x,
+			                         root->base.geometry.y - target_geom->y,
+			                         root->base.geometry.width, root->base.geometry.height,
+			                         root->corner_radius);
 		}
 		pixman_region32_fini(&corners);
 	}
@@ -673,9 +708,17 @@ renderer_repaint(struct target *target, pixman_region32_t *damage,
 		                base_damage);
 	}
 
+	wl_list_for_each(view, views, link)
+		view->shadow_drawn = false;
 	wl_list_for_each_reverse(view, views, link)
 	{
 		if (view->visible && view->base.screens & target->mask) {
+			struct compositor_view *root = stack_root(view);
+
+			if (!root->shadow_drawn && root->visible) {
+				root->shadow_drawn = true;
+				repaint_shadow(target, root, damage);
+			}
 			repaint_view(target, view, damage);
 		}
 	}
@@ -843,6 +886,15 @@ static void schedule_updates(uint32_t screens);
 static int window_style_token = -1;
 static uint64_t window_style;
 
+// the shadow's blur, offset and alpha ride in bytes 1, 2 and 3 of the state, 0 keeps the default
+static uint32_t
+window_style_byte(int shift, uint32_t fallback)
+{
+	uint32_t v = (uint32_t)(window_style >> shift) & 0xff;
+
+	return v ? v : fallback;
+}
+
 void
 compositor_apply_window_style(struct compositor_view *view)
 {
@@ -851,6 +903,8 @@ compositor_apply_window_style(struct compositor_view *view)
 #ifdef ENABLE_DARWIN_FB
 	layer_redraw(view);
 #endif
+	view->shadow = (window_style & WINDOW_STYLE_FLAT) ? 0 :
+	    window_style_byte(8, WINDOW_SHADOW_BLUR) + window_style_byte(16, WINDOW_SHADOW_OFFSET);
 }
 
 static int
@@ -930,12 +984,28 @@ compositor_damage_all(void)
 		return;
 	}
 
+	if (compositor.updating) {
+		compositor.damage_all_after_update = true;
+		return;
+	}
+
 	wl_list_for_each(screen, &swc.screens, link)
 	{
 		pixman_region32_union_rect(
 		    &compositor.damage, &compositor.damage, screen->base.geometry.x,
 		    screen->base.geometry.y, screen->base.geometry.width,
 		    screen->base.geometry.height);
+	}
+
+	schedule_updates(-1);
+}
+
+// a repaint with no new damage, for the cursor: the present redraws only where it was and where it is now
+void
+compositor_schedule_present(void)
+{
+	if (!compositor.initialized) {
+		return;
 	}
 
 	schedule_updates(-1);
@@ -1520,6 +1590,29 @@ raise_children(struct compositor_view *view)
 	}
 }
 
+// a new window placed exactly over another one, such as a second Terminal started on its own, steps down and
+// right until it lands clear, as macOS cascades, so the one under it stays visible
+void
+cascade_position(struct compositor_view *view, int32_t *x, int32_t *y)
+{
+	struct compositor_view *other;
+	bool moved = true;
+
+	for (int tries = 0; moved && tries < 32; tries++) {
+		moved = false;
+		wl_list_for_each(other, &compositor.views, link) {
+			if (other == view || !other->window || !other->visible)
+				continue;
+			if (other->base.geometry.x == *x && other->base.geometry.y == *y) {
+				*x += 26;
+				*y += 26;
+				moved = true;
+				break;
+			}
+		}
+	}
+}
+
 void
 raise_window(struct compositor_view *view)
 {
@@ -1760,6 +1853,7 @@ compositor_create_view(struct surface *surface)
 	view->corner_radius = 0;
 	view->shadow = 0;
 	view->layer = NULL;
+	view->shadow_drawn = false;
 	view->stack_layer = STACK_LAYER_NORMAL;
 	view->extents.x1 = 0;
 	view->extents.y1 = 0;
@@ -2034,10 +2128,10 @@ calculate_damage(void)
 		                          geom->y - view->buffer_offset_y);
 		pixman_region32_intersect(&surface_opaque, &surface_opaque,
 		                          &view_region);
-		if (view->corner_radius) {
+		if (stack_root(view)->corner_radius) {
 			pixman_region32_t corners;
 
-			corner_region(view, &corners);
+			corner_region(stack_root(view), &corners);
 			pixman_region32_subtract(&surface_opaque, &surface_opaque, &corners);
 			pixman_region32_fini(&corners);
 		}
@@ -2267,6 +2361,11 @@ perform_update(void *data)
 	pixman_region32_clear(&compositor.damage);
 	compositor.scheduled_updates &= ~updates;
 	compositor.updating = false;
+
+	if (compositor.damage_all_after_update) {
+		compositor.damage_all_after_update = false;
+		compositor_damage_all();
+	}
 }
 
 // the window whose title strip is under the point, if nothing above it covers the point
@@ -2474,6 +2573,7 @@ compositor_initialize(void)
 	compositor.scheduled_updates = 0;
 	compositor.pending_flips = 0;
 	compositor.updating = false;
+	compositor.damage_all_after_update = false;
 	compositor.zoom = 1.0f;
 	compositor.zoom_buffer = NULL;
 	if (!decor_initialize()) {

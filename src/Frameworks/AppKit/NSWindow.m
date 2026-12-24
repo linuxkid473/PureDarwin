@@ -36,6 +36,7 @@
 #import <Onyx2D/O2Context_gles.h>
 #import <Onyx2D/O2GraphicsState.h>
 #import <AppKit/NSWindow.h>
+#import <AppKit/NSScroller.h>
 #import <AppKit/NSColorSpace.h>
 #import <AppKit/NSTextField.h>
 #import <objc/runtime.h>
@@ -491,15 +492,16 @@ static NSScreen *PDScreenForFrame(NSRect frame) {
 }
 
 -(void)dealloc {
-   // a window released without being closed is still the window server's. Its number is its address, so the
-   // next window made there would take over the old surface, with its size and its frames
-   struct wsRPCWindow gone = {
-       { kWSWindowDestroy, sizeof(struct wsRPCWindow) - sizeof(struct wsRPCBase) },
-       _number, _frame.origin.x, _frame.origin.y,
-       _frame.size.width, _frame.size.height, _styleMask, 0, {'\0'}, _level
-   };
-
-   _windowServerRPC(&gone, sizeof(gone), NULL, NULL);
+    /* The window number is this object's address, so the next window allocated here gets the same
+     * number. A window freed without -close, such as a menu popup, has to leave the server here, or
+     * that next window would be handed this one's server window, with its size and old pixels. The
+     * server ignores a destroy for a window -close already ended. */
+    struct wsRPCWindow gone = {
+        { kWSWindowDestroy, sizeof(struct wsRPCWindow) - sizeof(struct wsRPCBase) },
+        _number, _frame.origin.x, _frame.origin.y,
+        _frame.size.width, _frame.size.height, _styleMask, 0, {'\0'}, _level
+    };
+    _windowServerRPC(&gone, sizeof(gone), NULL, NULL);
    [_representedURL release];
    [_colorSpace release];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -2199,6 +2201,8 @@ static char titlebarBandKey;
 }
 
 -(void)_serverDidGiveKeyFocus {
+   // the compositor raises the window it focuses
+   [self _orderRelativeToWindow:0 above:YES];
    if([self canBecomeKeyWindow] && ![self isKeyWindow])
     [self makeKeyWindow];
    [NSApp _menuBarActivateWindow:self];
@@ -3511,9 +3515,17 @@ static char restorableKey, fullScreenFrameKey, restorationClassKey;
 }
 
 -(void)miniaturize:sender {
+    static NSUInteger count;
+
+    _miniaturizeCount = ++count;
     _isMiniaturized = YES;
     _isZoomed = NO;
     [self _updateWSState];
+}
+
+// the higher, the later the window was minimized
+-(NSUInteger)_miniaturizeCount {
+    return _miniaturizeCount;
 }
 
 -(void)deminiaturize:sender {
@@ -4176,7 +4188,8 @@ static char restorableKey, fullScreenFrameKey, restorationClassKey;
 
 // the band along the frame that resizes the window, as kWSResize* edges, wider along the corners
 -(int)_resizeEdgesAtPoint:(NSPoint)point {
-    const CGFloat edge = 8.0, corner = 20.0;
+    // a thin band inside the frame, so the scroll bars along an edge stay reachable on a trackpad
+    const CGFloat edge = 4.0, corner = 14.0;
     CGFloat width = NSWidth(_frame), height = NSHeight(_frame);
     int edges = 0;
 
@@ -4195,6 +4208,15 @@ static char restorableKey, fullScreenFrameKey, restorationClassKey;
     if(top || bottom) {
         left = left || point.x <= corner;
         right = right || point.x >= width - corner;
+    }
+
+    // a scroll bar under the point takes the press, only the corner squares still resize over one
+    if(!((left || right) && (top || bottom))) {
+        NSView *view = [_backgroundView hitTest:point];
+
+        for(; view != nil; view = [view superview])
+            if([view isKindOfClass:[NSScroller class]])
+                return 0;
     }
 
     if(left)

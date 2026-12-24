@@ -11,15 +11,15 @@ let
     root = argonSrc;
     fileset = lib.fileset.unions (map (p: argonSrc + p) [
       "/linux/objc-compat" "/linux/iokit" "/linux/pdwifi-nm.c" "/linux/argon-session"
-      "/nix/pkgs/apple/foundation.nix" "/image.nix"
+      "/nix/pkgs/apple/foundation.nix" "/nix/version.nix"
       "/src/Frameworks/CoreFoundation" "/src/Frameworks/Foundation" "/src/Frameworks/Onyx2D"
       "/src/Frameworks/CoreGraphics" "/src/Frameworks/CoreText" "/src/Frameworks/QuartzCore"
       "/src/Frameworks/AppKit" "/src/Frameworks/WindowServer" "/src/Frameworks/ApplicationServices"
       "/src/Frameworks/OpenGL" "/src/Frameworks/CoreVideo" "/src/Libraries/CoreServices"
       "/src/ThirdParty/neuswc" "/src/ThirdParty/neuwld"
-      "/src/Userspace/Calculator" "/src/Userspace/Finder" "/src/Userspace/Dock" "/src/Userspace/SystemInformation"
-      "/src/Userspace/Terminal" "/src/Userspace/MenuBar" "/src/Userspace/Settings" "/src/Userspace/pddecor"
-      "/src/Userspace/wifiutil" "/src/Userspace/pdwm"
+      "/src/Userspace/Argon/Calculator" "/src/Userspace/Argon/Finder" "/src/Userspace/Argon/Dock" "/src/Userspace/Argon/SystemInformation"
+      "/src/Userspace/Argon/Terminal" "/src/Userspace/Argon/MenuBar" "/src/Userspace/Argon/Settings" "/src/Userspace/Argon/pddecor"
+      "/src/Userspace/CLI/Network/wifiutil" "/src/Userspace/Argon/pdwm"
     ]);
   };
 
@@ -201,7 +201,7 @@ let
         meson setup build/neuswc src/ThirdParty/neuswc --prefix $out -Dvideo=drm -Dinput=libinput -Dxwayland=disabled
       ninja -C build/neuswc install
       # pdwm, PureDarwin's window manager on libswc, which PD installs as /bin/neuswc
-      clang -O1 -g -o $out/bin/neuswc src/Userspace/pdwm/pdwm.c $(pkg-config --cflags --libs swc wayland-server xkbcommon) \
+      clang -O1 -g -o $out/bin/neuswc src/Userspace/Argon/pdwm/pdwm.c $(pkg-config --cflags --libs swc wayland-server xkbcommon) \
         -L$root/lib -Wl,--push-state,--whole-archive -largonnotify -Wl,--pop-state -lobjc -ldispatch -Wl,-rpath,$out/lib
     '';
   };
@@ -213,8 +213,8 @@ let
     pname = "argon";
     deps = [ objc corefoundation foundation graphics neuswc ];
     script = ''
-      u=src/Userspace
-      w=$top/$u/wifiutil
+      u=src/Userspace/Argon
+      w=$top/src/Userspace/CLI/Network/wifiutil
       # one tree for the frameworks, libargonobjc goes first so its file calls come ahead of libc's
       cp -a $root/lib/. $out/lib/
       chmod -R u+w $out/lib
@@ -312,8 +312,8 @@ let
         <cachedir prefix="xdg">argon-fontconfig</cachedir>
       </fontconfig>
       FC
-      # Argon's SystemVersion.plist, the version PD's image.nix gives PureDarwin and this tree's revision as the build
-      version=$(sed -n '/<key>ProductVersion<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;q}' image.nix)
+      # Argon's SystemVersion.plist, PureDarwin's macOS version from nix/version.nix and this tree's revision as the build
+      version=$(sed -n 's/^ *version = "\(.*\)";/\1/p' nix/version.nix)
       mkdir -p $out/System/Library/CoreServices
       cat > $out/System/Library/CoreServices/SystemVersion.plist <<PLIST
       <?xml version="1.0" encoding="UTF-8"?>

@@ -40,8 +40,8 @@ stdenv.mkDerivation {
     for f in *.c; do
       $cc -isysroot "$SDK" -mmacosx-version-min=26.5 -D_DARWIN_C_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
         -fno-stack-protector -O2 -Wall \
-        -I. -I${../../../src/Kernel/Extensions/PDBcm2835VCHIQ} \
-        -I${../../../src/Kernel/Extensions/PDDRMvc4/include/uapi/drm} -I${libdrm}/include/libdrm \
+        -I. -I${../../../src/Kernel/Extensions/Platform/PDBcm2835VCHIQ} \
+        -I${../../../src/Kernel/Extensions/Graphics/PDDRMvc4/include/uapi/drm} -I${libdrm}/include/libdrm \
         -I${ffmpeg}/usr/include -I${wayland}/include -I${libSystem}/usr/include \
         -c "$f" -o "''${f%.c}.o"
     done

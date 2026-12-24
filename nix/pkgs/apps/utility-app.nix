@@ -4,16 +4,20 @@
 , coregraphics, applicationservices, coreservices, windowserver, openglFramework, mesa
 , iokit
 
-# one of the built-in utility apps: its folder under src/Userspace, built with UtilityKit
+# one of the built-in utility apps: its folder under src/Userspace/Argon, built with UtilityKit
 , appName, appDir, executable ? appDir, installDir ? "Applications", iconSvg
 , description
-, src ? ../../../src/Userspace
+, argonSrc ? ../../../src/Userspace/Argon
 , targetTriple ? "x86_64-apple-darwin20.4" }:
 
 stdenv.mkDerivation {
   pname = "puredarwin-" + lib.toLower executable;
   version = "0.1";
-  inherit src;
+  # only this app and UtilityKit, so editing another app leaves this one alone
+  src = lib.fileset.toSource {
+    root = argonSrc;
+    fileset = lib.fileset.unions [ (argonSrc + "/${appDir}") (argonSrc + "/UtilityKit") ];
+  };
   dontConfigure = true;
   dontFixup = true;
   dontStrip = true;

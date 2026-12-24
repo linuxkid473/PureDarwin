@@ -1,4 +1,4 @@
-# swift-foundation.nix - swift-foundation (FoundationEssentials and the collections it uses) of Swift 6.3.3,
+# swift-foundation.nix - swift-foundation (FoundationEssentials and the collections it uses) of Swift,
 # built on the swift runtime and Synchronization as /usr/lib/swift
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
@@ -18,37 +18,19 @@
 }:
 
 let
+  swiftRelease = import ./swift-release.nix;
+  swiftSources = swiftRelease.sources fetchFromGitHub;
   arch = if lib.hasPrefix "arm64" targetTriple then "arm64" else "x86_64";
   platdef = lib.optionalString (arch == "arm64") "-DXNU_PLATFORM_MacOSX=1";
 
-  swiftSrc = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-7/jT/U0sOsr4iWnCluyUWjnD/XH5CnPyAG9EQ+Nq+tI=";
-  };
-  sfSrc = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift-foundation";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-sXlA1n7SmgneUxsS7+/xNwbIOyGvLmofNXxrIG1Pq9w=";
-  };
-  icuSrc = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift-foundation-icu";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-+Syca40t4KYTs6Y0qgfntziUebEmHdq1tNNbLau4bwc=";
-  };
-  collectionsSrc = fetchFromGitHub {
-    owner = "apple";
-    repo = "swift-collections";
-    rev = "1.1.6";
-    hash = "sha256-+f9Azcl+NbDvxlMsX0UbT3n87aYaBR1Kjp3rDqoLgkA=";
-  };
+  swiftSrc = swiftSources.swift;
+  sfSrc = swiftSources.foundation;
+  icuSrc = swiftSources.foundationIcu;
+  collectionsSrc = swiftSources.collections;
 in
 stdenv.mkDerivation {
   pname = "puredarwin-swift-foundation";
-  version = "6.3.3";
+  inherit (swiftRelease) version;
 
   dontUnpack = true;
   outputs = [ "out" "dev" ];
@@ -152,8 +134,12 @@ stdenv.mkDerivation {
         }
     }
     LD
+    # Include the legacy Data representation selected by the Darwin deployment target.
+    echo 'target_sources(FoundationEssentials PRIVATE Representations/Data+LegacyRepresentation.swift)' >> $W/sfsrc/Sources/FoundationEssentials/Data/CMakeLists.txt
     # the public value types mangle as Foundation, the module Apple-built apps bind them to (they moved to FoundationEssentials on macOS 14 and kept their names)
     echo 'target_compile_options(FoundationEssentials PRIVATE "SHELL:-Xfrontend -module-abi-name -Xfrontend Foundation")' >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
+    # Use the portable allocation path when typed allocation APIs are unavailable.
+    echo 'target_compile_options(FoundationEssentials PRIVATE -DNO_TYPED_MALLOC)' >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
     # and resilient, as Apple's is: the classes and protocols of apps built for macOS are called through dispatch thunks
     echo 'target_compile_options(FoundationEssentials PRIVATE -enable-library-evolution)' >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
     # libtool for the static archives swiftc makes
@@ -180,10 +166,10 @@ stdenv.mkDerivation {
     export PATH=$W/bin:$PATH
     cmake -S $W/sfsrc -B $W/sf -G Ninja \
       --toolchain $W/pd-darwin.cmake \
-      -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-      -DCMAKE_C_COMPILER_TARGET=${arch}-apple-macosx13.0 \
-      -DCMAKE_CXX_COMPILER_TARGET=${arch}-apple-macosx13.0 \
-      -DCMAKE_Swift_COMPILER_TARGET=${arch}-apple-macosx13.0 \
+      -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+      -DCMAKE_C_COMPILER_TARGET=${arch}-apple-macosx26.0 \
+      -DCMAKE_CXX_COMPILER_TARGET=${arch}-apple-macosx26.0 \
+      -DCMAKE_Swift_COMPILER_TARGET=${arch}-apple-macosx26.0 \
       -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
       -DCMAKE_INSTALL_PREFIX=/usr \
       -DCMAKE_INSTALL_NAME_DIR=/usr/lib/swift -DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON \

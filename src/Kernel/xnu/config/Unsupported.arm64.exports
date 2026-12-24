@@ -36,3 +36,4 @@ _pd_bcm2837_spin_release
 _PE_console_mirror_putc
 _msgbufp
 _pd_dump_threads
+_vc_panic_console_set

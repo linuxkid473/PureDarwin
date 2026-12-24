@@ -22,6 +22,8 @@
 , imageExtraPackagesArm64VirtFull ? [ ]
 , imageExtraPackagesArm64Configd
 , sudoArm64Build ? null
+, elftransArm64Build ? null
+, elftransX86Arm64Build ? null
 , iographicsBuild
 , llvmCrossBuild
 , mesaVenusWaylandBuild
@@ -115,9 +117,14 @@
 , kcGpuBuild
 , gpuDefaultPackages
 , mesaDefaultBuild
+# the dyld shared cache builder for the build host, for the images that ship a shared cache
+, pdCacheBuilder ? null
 }:
 
 let
+  # the whole-tree filter runs per path, so primops only, lib.hasPrefix and lib.removePrefix go through warnIf
+  repoRoot = "${toString ../.}/";
+  repoRootLen = builtins.stringLength repoRoot;
   # the kernel, libSystem and the userland: Apple's releases under the APSL, BSD code, PureDarwin's own
   baseSystemLicences = with lib.licenses; [ apsl20 bsd2 bsd3 mpl20 mit ];
   fullBuild = mkPureDarwinBuild {
@@ -127,8 +134,11 @@ let
     src = lib.cleanSourceWith {
       src = ../.;
       filter = path: type:
-        let rel = lib.removePrefix "${toString ../.}/" (toString path); in
-        !(rel == "flake.nix" || rel == "flake.lock" || rel == "nix" || lib.hasPrefix "nix/" rel);
+        let
+          p = toString path;
+          rel = if builtins.substring 0 repoRootLen p == repoRoot then builtins.substring repoRootLen (builtins.stringLength p) p else p;
+        in
+        !(rel == "flake.nix" || rel == "flake.lock" || rel == "nix" || builtins.substring 0 4 rel == "nix/");
     };
     buildTargets = [ "xnu" "kexts" "libsystem_kernel" ];
     installUserland = false;
@@ -389,7 +399,13 @@ let
     nano = pd.nano;
     less = pd.less;
     vim = pd.vim;
+    htop = pd.htop;
     stty = pd.stty;
+    # /usr/bin/rsync
+    openrsync = pd.openrsync;
+    mtree = pd.mtree;
+    gzip = pd.gzip;
+    patch = pd.patch;
     bmake = pd.bmake;
     gnumake = pd.gnumake;
     ninja = pd.ninja;
@@ -405,14 +421,17 @@ let
     bison = pd.bison;
     flex = pd.flex;
     python = pd.python;
-    #perl = perlBuild;
+    perl = pd.perl;
     zsh = pd.zsh;
     # /bin/bash: Darwin software and Nix's sandbox profiles expect it.
     bash = pd.bash;
-    toybox = pd.toybox;
+    toybox = pd.toybox.override { withTarWrapper = false; };
+    # bsdtar is /usr/bin/tar as on macOS, MacPorts and pkg tools pass it bsdtar switches
+    bsdtar = pd.bsdtar;
     file = pd.file;
     openssl = pd.openssl;
     curl = pd.curl;
+    wget = pd.wget;
     openssh = pd.openssh;
     git = pd.git;
     migcomDarwin = migcomDarwinBuild;
@@ -422,6 +441,8 @@ let
     # plutil and defaults, PureDarwin's own on CoreFoundation
     plutil = pd.plutil;
     defaults = pd.defaults;
+    # PlistBuddy, scutil --get and caffeinate
+    plisttools = pd.plisttools;
     dtrace = pd.dtrace;
     xkbcommon = pd.xkbcommon;
     fastfetch = pd.fastfetch;
@@ -465,6 +486,8 @@ let
     swift-frameworks = pd.swiftFrameworks;
     # SwiftUI and AppIntents, which the minimal images already carry and SwiftUI apps link
     swiftui = pd.swiftui;
+    # Charts, Swift Charts over SwiftUI, which iTerm2 links
+    charts = pd.charts;
     appintents = pd.appintents;
     # CryptoKit.framework, the hash functions the Xcode toolchain links
     cryptokit = pd.cryptokit;
@@ -678,7 +701,7 @@ let
     bison = pd.bison;
     flex = pd.flex;
     python = pd.python;
-    #perl = perlBuild;
+    perl = pd.perl;
   };
 
   linuxPackages =
@@ -836,6 +859,8 @@ let
         extraKexts = [
           "${kextsArm64Build}/System/Library/Extensions/IO80211Family.kext"
           "${kextsArm64Build}/System/Library/Extensions/PDQwx.kext"
+          # the video decoder: matches and registers at boot, powers up only while a decode session needs it
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomIris.kext"
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMDri.kext"
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMmsm.kext"
         ];
@@ -848,6 +873,8 @@ let
           "AppleUSBEHCI" "AppleUSBOHCI"
           # the e1000 nic is pci only, the x13s has none
           "PDFBSDem"
+          # room for qwz in PDQwx: no sata and no allwinner sd slot here
+          "RavynAHCIPort" "PDSun50iSD"
         ];
       };
       kcArm64Sc8280xpDebugBuild = boardKc "sc8280xp" kernelArm64Sc8280xpDebugBuild {
@@ -871,21 +898,44 @@ let
           { node = "/soc@0/pinctrl@f100000"; spi = 208; }
         ] ++ [
           { node = "/soc@0/pinctrl@f100000"; prop = "ngpios"; type = "u"; value = "239"; }
+        ] ++ lib.concatMap (host: [
+          # PDDesignWarePCI's iMSI: msi0-3 as GIC INTIDs, and a block below 4 GiB for the msi target
+          { inherit (host) node; prop = "interrupt-parent"; type = "x"; value = "0x7ff00002"; }
+          { inherit (host) node; prop = "interrupts"; type = "u"; value = host.msi; }
+          { inherit (host) node; prop = "puredarwin,dma32-size"; type = "x"; value = host.dma32; }
+        ]) [
+          { node = "/soc@0/pci@1bf8000"; dma32 = "0x100000"; msi = [ "805" "806" "869" "870" ]; }  # pcie6a, the nvme, SPI 773 774 837 838
+          # pcie4 also holds the wi-fi rings and firmware memory
+          { node = "/soc@0/pci@1c08000"; dma32 = "0x4000000"; msi = [ "173" "174" "175" "176" ]; }  # pcie4, the wcn7850, SPI 141-144
         ];
       };
       yogaKc = boardKc "x1e80100" kernelArm64X1e80100DebugBuild {
         extraKexts = [
+          "${kextsArm64Build}/System/Library/Extensions/IO80211Family.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQwx.kext"
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMDri.kext"
           "${drmMsmArm64Build}/System/Library/Extensions/PDDRMmsm.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomSCM.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomSMEM.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomPAS.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomGlink.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomQRTR.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomBattMgr.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomSCMI.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomTsens.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomSPMI.kext"
+          "${kextsArm64Build}/System/Library/Extensions/PDQcomUCSI.kext"
         ];
         omitKexts = [
           "PDTegraSDMMC" "PDTegraUSB" "PDTegraXUSB" "PDTegraDisplay"
           "PDPowerVR" "PDSun60iDisplay" "PDSg2002SD" "PDSg2002Eth"
           "IOVirtIOFamily" "IOVirtIOGPU" "IOVirtIOBlock" "IOVirtIONet"
-          "AppleUSBEHCI" "AppleUSBOHCI" "PDFBSDem"
+          "AppleUSBEHCI" "AppleUSBOHCI" "PDFBSDem" "IOGOPFramebuffer"
+          # room for the wi-fi kexts: this board has no sata, allwinner sd or usb gadget port, and no hfs disk
+          "RavynAHCIPort" "PDSun50iSD" "PDGadgetFamily" "PDUSBNCM" "hfs" "HFSEncodings"
         ];
       };
-      # No display driver yet, so neuswc composites on the CPU into IOGOPFramebuffer
+      # The X1E80100 display presenter scans out CPU-rendered buffers.
       yogaNeuswcEnv = pkgs.runCommand "puredarwin-yoga-neuswc-env" { } ''
         mkdir -p $out/etc
         printf '%s\n' 'NEUSWC_ENV="ARGON_GFX=cpu"' 'NEUSWC_LOG=/var/log/neuswc.log' > $out/etc/neuswc.env
@@ -898,7 +948,7 @@ let
           ++ argonDesktopSc8280xpArm64Packages
           # libGL and the rest of Mesa, where llvmpipe draws while there is no GPU driver
           ++ lib.optional (a690GlArm64Bundle != null) a690GlArm64Bundle
-          ++ [ yogaNeuswcEnv ];
+          ++ [ yogaNeuswcEnv adspFirmwareBuild qwzFirmwareBuild ];
         kc = yogaKc;
         xnuLoader = yogaLoader;
         apfsprogs = pkgs.apfsprogs;
@@ -908,6 +958,7 @@ let
         inherit rootUUID;
         imageFileName = "puredarwin-arm64-yoga-slim7x-desktop.img";
         boardDtb = yogaDtb;
+        espFirmware = map (f: "${adspFirmwareBuild}/Library/Firmware/qcom/x1e80100/LENOVO/83ED/${f}") [ "qcadsp8380.mbn" "adsp_dtbs.elf" "adspr.jsn" "adsps.jsn" "adspua.jsn" "battmgr.jsn" "cdspr.jsn" ];
         bootArgs = "debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0";
       };
       # Raspberry Pi 3B desktop: the Yoga recipe's userland. neuswc composites with gl on the VideoCore IV
@@ -944,9 +995,9 @@ let
       # image-store-minimal plus Nix and a toolchain, a PD guest that builds natively
       builderPackageSet = {
         inherit (imageExtraPackageSet)
-          nix llvm bash zsh toybox file openssl curl libcurl-dylib libz-dylib openssh git xz unzip bzip2
+          nix llvm bash zsh toybox file openssl curl wget libcurl-dylib libz-dylib openssh git xz unzip bzip2 bsdtar
           gnumake bmake ninja cmake clang meson pkgconf gnum4 autoconf automake bison flex
-          python migcomDarwin dsymutil libcxx-dylib libcxxabi-dylib libiconv nano xxd kc-tools-guest
+          python perl migcomDarwin dsymutil libcxx-dylib libcxxabi-dylib libiconv nano xxd kc-tools-guest
           corefoundation systemConfiguration icucore libobjc;
         cctools = pd.cctools;
         sudo = pd.sudo;
@@ -961,6 +1012,8 @@ let
         stage2Lba = 34;
       };
       imageHfsBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystem;
         extraPackages = imageExtraPackages;
         kc = kcBuild;
@@ -973,6 +1026,8 @@ let
         #testAudioFile = /home/vali/development/darwin/stillalive.pcm;
       };
       imageApfsBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystem;
         extraPackages = imageExtraPackages;
         kc = kcBuild;
@@ -983,6 +1038,8 @@ let
         imageFileName = "puredarwin-apfs.img";
       };
       imageDebugBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystem;
         extraPackages = lib.attrValues imageExtraPackageSet;
         kc = kcDebugBuild;
@@ -1057,7 +1114,7 @@ let
       };
       imageArm64VirtMinimalBuild = pkgs.callPackage ../image.nix {
         baseSystem = splitBaseSystemArm64VirtMinimal;
-        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build ];
+        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build ] ++ lib.optional (elftransArm64Build != null) elftransArm64Build ++ lib.optional (elftransX86Arm64Build != null) elftransX86Arm64Build;
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
@@ -1081,7 +1138,7 @@ let
       };
       netbootArm64VirtMinimalBuild = pkgs.callPackage ../image.nix {
         baseSystem = splitBaseSystemArm64VirtMinimal;
-        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build ];
+        extraPackages = [ zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build ] ++ lib.optional (elftransArm64Build != null) elftransArm64Build ++ lib.optional (elftransX86Arm64Build != null) elftransX86Arm64Build;
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
@@ -1212,7 +1269,8 @@ let
       } ''
         mkdir -p root/EFI/BOOT $out
         cp ${kcArm64Sdm670Build}/kernel root/EFI/BOOT/kernel
-        printf '%s' ${lib.escapeShellArg "-v debug=0x218 -nogzalloc_mode keepsyms=1 rd=md0 hid-legacy-shim=1"} > root/EFI/BOOT/boot-args.txt
+        # gopconsole: the kernel log follows the loader's on the splash framebuffer, the uart needs a usb-c debug cable
+        printf '%s' ${lib.escapeShellArg "-v debug=0x218 -nogzalloc_mode keepsyms=1 rd=md0 hid-legacy-shim=1 gopconsole=1"} > root/EFI/BOOT/boot-args.txt
         gzip -9n < ${ramdiskArm64Sdm670Build}/ramdisk.img > root/ramdisk.img.gz
         (cd root && find EFI ramdisk.img.gz | sort | cpio -o -H newc --reproducible --quiet) > initrd.cpio
         # the sdm670 loader: its Image header says text_offset 0x80000, the 3a's ABL refuses a boot image whose
@@ -1371,18 +1429,31 @@ let
           pd.mesaDemosNox
       ]);
       imageWaylandBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystemWayland;
         # the same desktop session as image-wayland-minimal, over the full userland
-        # the minimal built-in browser Web on WebKitGTK, only here where the GTK stack is
+        # Ladybird is the browser
         # and the wifi firmware full has, without it no realtek, intel or qualcomm card joined a network here
         extraPackages = lib.unique (lib.attrValues waylandOnlyExtraPackageSet ++ waylandDesktopPackages
-          ++ gpuDefaultPackages ++ [ pdkextFiles pd.webkitgtk pd.web pd.sdl2 pd.ffmpeg ]
+          ++ gpuDefaultPackages ++ [ pdkextFiles pd.ladybird-app pd.sdl2 pd.ffmpeg ]
           ++ [ rtw89FirmwareBuild rtw88FirmwareBuild rtwnFirmwareBuild iwnFirmwareBuild runFirmwareBuild qwxFirmwareBuild ]);
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
         imageFileName = "puredarwin-wayland.img";
         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 gen9_debug=1 ahci_debug=1 csr-active-config=0x23 dtrace_kernel_symbol_mode=1 pdnouveau=1";
+      };
+      # image-wayland with the system tree copied into the root, the layout before the store, to compare against
+      imageWaylandCopiedBuild = imageWaylandBuild.override {
+        nixStore = false;
+        imageFileName = "puredarwin-wayland-copied.img";
+      };
+      # image-wayland with its generation's dyld shared cache, to measure what the cache buys
+      imageWaylandCacheBuild = imageWaylandBuild.override {
+        sharedCache = true;
+        inherit pdCacheBuilder;
+        imageFileName = "puredarwin-wayland-cache.img";
       };
       # the system tree without kernel, kexts, kernel collections, firmware and boot files, for pdlinux
       # Mesa and the Vulkan loader are the ones with the X11 window system platforms next to Wayland, and the X client
@@ -1505,7 +1576,7 @@ let
       '';
       # payloads the pdlinux desktop does not use: wine and its helpers, dxvk, and the in-guest development tools
       # (clang stays, mslc compiles Metal shaders through it)
-      pdlinuxDroppedPackages = [ "wine" "winetricks" "cabextract" "dxvk" "kc-tools-guest" "dsymutil" "migcomDarwin" "cctools" "python" "nano" "pd-selftest" "nsalert-test" ];
+      pdlinuxDroppedPackages = [ "wine" "winetricks" "cabextract" "dxvk" "kc-tools-guest" "dsymutil" "migcomDarwin" "cctools" "python" "perl" "nano" "pd-selftest" "nsalert-test" ];
       # meta.license and the WHENCE licence files of a firmware package made from linux-firmware
       linuxFirmwareLicence = pkgs.callPackage ./licences/linux-firmware.nix { };
       # wifi firmware the drivers load from /Library/Firmware/<driver>, kept out
@@ -1617,11 +1688,50 @@ let
         cp ${pkgs.linux-firmware.src}/LICENSES/LICENSE.QualcommAtheros_ath10k $fw/ 2>/dev/null || \
           cp ${pkgs.linux-firmware.src}/LICENSE.QualcommAtheros_ath10k $fw/
       '';
+      # WCN7850 firmware for PDQwx from linux-firmware, under the names qwz(4) asks for
+      qwzFirmwareBuild = pkgs.runCommand "puredarwin-qwz-firmware" (linuxFirmwareLicence [ "LICENSE.qcom" "NOTICE.qcom" "ath12k/WCN7850/hw2.0/Notice.txt" ]) ''
+        fw=$out/Library/Firmware/qwz
+        mkdir -p $fw
+        dir=${pkgs.linux-firmware}/lib/firmware/ath12k/WCN7850/hw2.0
+        for f in amss m3 board-2; do
+          src=$dir/$f.bin
+          dst=$fw/qwz-wcn7850-hw2.0-$f
+          if [ -e "$src.zst" ]; then ${pkgs.zstd}/bin/zstd -dqf "$src.zst" -o "$dst"
+          elif [ -e "$src.xz" ]; then ${pkgs.xz}/bin/xz -dc "$src.xz" > "$dst"
+          elif [ -e "$src" ]; then cp -L "$src" "$dst"
+          else echo "no $f.bin for the wcn7850" >&2; exit 1
+          fi
+        done
+        if [ -e $dir/Notice.txt.zst ]; then ${pkgs.zstd}/bin/zstd -dqf $dir/Notice.txt.zst -o $fw/Notice.WCN7850.txt
+        else cp -L $dir/Notice.txt $fw/Notice.WCN7850.txt
+        fi
+        for l in LICENSE.qcom NOTICE.qcom; do
+          cp ${pkgs.linux-firmware.src}/LICENSES/$l $fw/ 2>/dev/null || cp ${pkgs.linux-firmware.src}/$l $fw/
+        done
+      '';
       # adreno a690: a660 sqe and gmu images and lenovo's zap shader, under LICENSE.qcom
+      # qcvss8280.mbn is the x13s's video decoder firmware for PDQcomIris, from the same folder and licence
       adrenoFirmwareBuild = pkgs.runCommand "puredarwin-adreno-firmware" (linuxFirmwareLicence [ "LICENSE.qcom" "NOTICE.qcom" ]) ''
         fw=$out/Library/Firmware/qcom
         mkdir -p $fw/sc8280xp/LENOVO/21BX
-        for f in a660_sqe.fw a660_gmu.bin sc8280xp/LENOVO/21BX/qcdxkmsuc8280.mbn; do
+        for f in a660_sqe.fw a660_gmu.bin sc8280xp/LENOVO/21BX/qcdxkmsuc8280.mbn sc8280xp/LENOVO/21BX/qcvss8280.mbn; do
+          src=${pkgs.linux-firmware}/lib/firmware/qcom/$f
+          if [ -e "$src.zst" ]; then ${pkgs.zstd}/bin/zstd -dqf "$src.zst" -o $fw/$f
+          elif [ -e "$src.xz" ]; then ${pkgs.xz}/bin/xz -dc "$src.xz" > $fw/$f
+          else cp -L "$src" $fw/$f
+          fi
+        done
+        for l in LICENSE.qcom NOTICE.qcom; do
+          cp ${pkgs.linux-firmware.src}/LICENSES/$l $fw/ 2>/dev/null || cp ${pkgs.linux-firmware.src}/$l $fw/
+        done
+      '';
+      # adsp firmware of the yoga slim 7x (lenovo 83ED), under LICENSE.qcom
+      adspFirmwareBuild = pkgs.runCommand "puredarwin-adsp-firmware" (linuxFirmwareLicence [ "LICENSE.qcom" "NOTICE.qcom" ]) ''
+        fw=$out/Library/Firmware/qcom
+        mkdir -p $fw/x1e80100/LENOVO/83ED
+        for f in x1e80100/LENOVO/83ED/qcadsp8380.mbn x1e80100/LENOVO/83ED/adsp_dtbs.elf \
+          x1e80100/LENOVO/83ED/adspr.jsn x1e80100/LENOVO/83ED/adsps.jsn x1e80100/LENOVO/83ED/adspua.jsn \
+          x1e80100/LENOVO/83ED/battmgr.jsn x1e80100/LENOVO/83ED/cdspr.jsn; do
           src=${pkgs.linux-firmware}/lib/firmware/qcom/$f
           if [ -e "$src.zst" ]; then ${pkgs.zstd}/bin/zstd -dqf "$src.zst" -o $fw/$f
           elif [ -e "$src.xz" ]; then ${pkgs.xz}/bin/xz -dc "$src.xz" > $fw/$f
@@ -1668,6 +1778,7 @@ let
           pd.swiftFoundationOverlay
           pd.swiftFrameworks
           pd.swiftui
+          pd.charts
           pd.appintents
           pd.cryptokit
           pd.swiftSystem
@@ -1694,6 +1805,8 @@ let
           # plutil and defaults on CoreFoundation and CFPreferences
           pd.plutil
           pd.defaults
+          # PlistBuddy, scutil --get and caffeinate
+          pd.plisttools
           pd.dtrace
           pd.libzDylib
         ]
@@ -1701,6 +1814,8 @@ let
       # csr-active-config and the kernel's own fbt symbols, as the full images have, so dtrace sees every provider
       minimalBootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 gen9_debug=1 pdnouveau=1 csr-active-config=0x23 dtrace_kernel_symbol_mode=1";
       imageMinimalBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystemMinimal;
         extraPackages = strippedExtraPackages;
         kc = kcBuild;
@@ -1746,18 +1861,18 @@ let
         auxLoad = [ "org.puredarwin.example.AuxHello" ];
         imageFileName = "puredarwin-aux-test.img";
       };
-      # image-minimal with the system tree in /nix/store, the Apple paths link through /run/current-system
+      # image-minimal under another name, kept for the pd-update tests that build it. Every image with a Nix has the
+      # system tree in /nix/store now
       imageStoreMinimalBuild = imageMinimalBuild.override {
-        nixStore = true;
-        extraPackages = strippedExtraPackages ++ [ imageExtraPackageSet.nix ];
         imageFileName = "puredarwin-store-minimal.img";
-        rootMB = 1024;
       };
       # BIOS boot through GRUB and xnu-loader's Multiboot2 ELF. UEFI still works
       grubMultibootBoot = xnu-loader.packages.${system}.kernel-grub-bios;
       # GRUB (BIOS and UEFI) loading xnu-loader through the Linux boot protocol,
       # with the kernel collection and boot-args in a cpio initrd
       imageGrubLinuxMinimalBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystemMinimal;
         extraPackages = strippedExtraPackages;
         kc = kcBuild;
@@ -1809,10 +1924,18 @@ let
         cp ${pd.userland}/usr/sbin/pdkext $out/usr/sbin/pdkext
         cp ${pd.userland}/System/Library/LaunchDaemons/org.puredarwin.pdkext.plist $out/System/Library/LaunchDaemons/
       '';
+      # chown and sysctl from the userland, activation sets owners with one and the other tells which generation booted
+      # reboot and shutdown are what an update, the login window and the installer restart with
+      updateCommandFiles = pkgs.runCommand "puredarwin-update-commands" { } ''
+        mkdir -p $out/bin
+        for c in chown sysctl reboot shutdown halt poweroff; do cp "$(find ${pd.userlandNox} -path "*/bin/$c" | head -n 1)" $out/bin/$c; done
+      '';
       imageWaylandMinimalBuild = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystemStripped;
         extraPackages = lib.unique (strippedExtraPackages ++ waylandDesktopPackages ++ [ binShBuild ]
-          ++ gpuDefaultPackages ++ [ pdkextFiles ]);
+          ++ gpuDefaultPackages ++ [ pdkextFiles updateCommandFiles ]);
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
@@ -1835,6 +1958,8 @@ let
             mkdir -p $out/bin
             for c in mount umount; do cp "$(find ${pd.userlandNox} -path "*/sbin/$c" | head -n 1)" $out/sbin/$c; done
             cp "$(find ${pd.userlandNox} -path '*/bin/sync' | head -n 1)" $out/bin/sync
+            # pdinstall finds the disk it runs from with BSD stat flags, toybox's stat has none
+            cp "$(find ${pd.userlandNox} -path '*/bin/stat' | head -n 1)" $out/bin/stat
           '')
           # the session opens Install PureDarwin on the drive that has this file, pdinstall leaves it behind
           (pkgs.runCommand "puredarwin-install-media-marker" { } "mkdir -p $out; echo 1 > $out/.pd-install-media")
@@ -1847,8 +1972,10 @@ let
       installerRamdiskBuild = imageInstallerBuild.override (old: {
         netbootOnly = true;
         useRamdisk = true;
-        # the tree is about 650 MB, the rest is what the live system can write
-        ramdiskMB = 1024;
+        # pdinstall copies the live system to the disk, so what it installs gets the store layout and pd-update
+        nixStore = true;
+        # the tree is about 1200 MB, the rest is what the live system can write
+        ramdiskMB = 1536;
         bootArgs = old.bootArgs + " rd=md0";
       });
       # a hybrid ISO: the ESP (loader, kernel, ramdisk) is a file inside the ISO that El Torito boots from a CD,
@@ -1947,7 +2074,8 @@ let
               (q "-vga") ''"''${PUREDARWIN_VM_VGA:-std}"''
             ]
             ++ lib.optionals pciMmio64 [
-              (q "-fw_cfg") (q "name=opt/ovmf/X-PciMmio64Mb,string=2048")
+              # PUREDARWIN_VM_MMIO64_MB=33554432 puts the 64-bit BARs above 16 TiB, as some firmware does
+              (q "-fw_cfg") ''"name=opt/ovmf/X-PciMmio64Mb,string=''${PUREDARWIN_VM_MMIO64_MB:-2048}"''
             ]
             ++ [
               (q "-drive") ''"if=pflash,format=raw,unit=0,readonly=on,file=$ovmf_code"''
@@ -2364,6 +2492,8 @@ let
       wslBootArgs = "keepsyms=1 rd=md0 pd_pivot_root=1";
       wslDebugBootArgs = "-v keepsyms=1 serial=3 rd=md0 pd_pivot_root=1";
       wslImage = pkgs.callPackage ../image.nix {
+        systemNix = imageExtraPackageSet.nix;
+        updateTools = [ pd.pdbless pd.pdUpdateHelper pd.msdosCmds ];
         baseSystem = splitBaseSystemMinimal;
         extraPackages = strippedExtraPackages;
         kc = kcBuild;
@@ -2501,9 +2631,9 @@ EOF
             cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd "$state_dir/OVMF_VARS.fd"
             chmod u+w "$state_dir/OVMF_VARS.fd"
           fi
-          # XNU cannot map OVMF's default 64-bit BAR window, so keep it low
+          # a 2 GB 64-bit BAR window by default, PUREDARWIN_VM_MMIO64_MB=33554432 puts the BARs above 16 TiB
           firmware_args=(
-            -fw_cfg "name=opt/ovmf/X-PciMmio64Mb,string=2048"
+            -fw_cfg "name=opt/ovmf/X-PciMmio64Mb,string=''${PUREDARWIN_VM_MMIO64_MB:-2048}"
             -drive "if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
             -drive "if=pflash,format=raw,file=$state_dir/OVMF_VARS.fd"
           )
@@ -2789,6 +2919,8 @@ EOF
       opengl-framework-nox = pd.openglFrameworkNox;
       mesa-demos-nox = pd.mesaDemosNox;
       image-wayland = imageWaylandBuild;
+      image-wayland-copied = imageWaylandCopiedBuild;
+      image-wayland-cache = imageWaylandCacheBuild;
       # the same image under the desktop's name
       image-argon = imageWaylandBuild;
       # the Argon image with one local account, so it boots to the login screen
@@ -2835,6 +2967,7 @@ EOF
       msdos-cmds = pd.msdosCmds;
       pdbless = pd.pdbless;
       image-aux-test = imageAuxTestBuild;
+      image-store-minimal = imageStoreMinimalBuild;
       image-builder = imageBuilderBuild;
       # the 32-bit uefi loader, so other images can carry it next to BOOTX64.EFI
       xnu-loader-ia32 = xnuLoaderIa32;

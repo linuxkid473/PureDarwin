@@ -10,7 +10,7 @@
 , swiftFoundation
 , swiftFoundationOverlay
 , swiftSysroot
-  # CoreSpotlight.framework, whose attribute set class indexed entities hand back
+  # CoreSpotlight.framework, whose attribute set class indexed entities hand back, from the AppKit-free half
 , appFrameworks
 , targetTriple ? "x86_64-apple-darwin20.4"
   # src/Frameworks/AppIntents
@@ -18,14 +18,11 @@
 }:
 
 let
+  swiftRelease = import ./swift-release.nix;
+  swiftSources = swiftRelease.sources fetchFromGitHub;
   arch = if lib.hasPrefix "arm64" targetTriple then "arm64" else "x86_64";
   platdef = lib.optionalString (arch == "arm64") "-Xcc -DXNU_PLATFORM_MacOSX=1";
-  swiftSrc = fetchFromGitHub {
-    owner = "swiftlang";
-    repo = "swift";
-    rev = "swift-6.3.3-RELEASE";
-    hash = "sha256-7/jT/U0sOsr4iWnCluyUWjnD/XH5CnPyAG9EQ+Nq+tI=";
-  };
+  swiftSrc = swiftSources.swift;
   installName = "/System/Library/Frameworks/AppIntents.framework/Versions/A/AppIntents";
   coreSpotlight = "/System/Library/Frameworks/CoreSpotlight.framework/Versions/A/CoreSpotlight";
 in
@@ -70,7 +67,7 @@ stdenv.mkDerivation {
       -emit-library -o $FW/AppIntents \
       -Xlinker -install_name -Xlinker ${installName} \
       -Xlinker -compatibility_version -Xlinker 1.0.0 \
-      ${src}/*.swift -framework Foundation ${appFrameworks}${coreSpotlight}
+      ${src}/*.swift -framework Foundation ${appFrameworks.core or appFrameworks}${coreSpotlight}
     cp ${src}/Info.plist $FW/Resources/Info.plist
     runHook postBuild
   '';

@@ -26,6 +26,7 @@ int pd_wpa_configure(struct ieee80211vap *vap, const uint8_t *pmk,
 void pd_wpa_reset(struct ieee80211vap *vap);
 int pd_fbsd_up(void *ifp);
 int pdos_bootarg_int(const char *name, int def);
+int pd_wpa_msg1_count(struct ieee80211vap *vap);
 
 #define PD_SCAN_BUFFER	(24 * 1024)
 
@@ -283,6 +284,8 @@ pd_wlan_join(void *cookie, const uint8_t *ssid, uint32_t ssid_len,
 			return error;
 
 		wlan_set(ifp, IEEE80211_IOC_WPA, 2, NULL, 0);
+		// without this net80211 opens the port on association, before the handshake checked the key
+		wlan_set(ifp, IEEE80211_IOC_AUTHMODE, IEEE80211_AUTH_WPA, NULL, 0);
 		wlan_set(ifp, IEEE80211_IOC_PRIVACY, 1, NULL, 0);
 		wlan_set(ifp, IEEE80211_IOC_DROPUNENCRYPTED, 1, NULL, 0);
 		error = wlan_set(ifp, IEEE80211_IOC_APPIE, IEEE80211_APPIE_WPA, ie, ielen);
@@ -290,6 +293,7 @@ pd_wlan_join(void *cookie, const uint8_t *ssid, uint32_t ssid_len,
 			return error;
 	} else {
 		wlan_set(ifp, IEEE80211_IOC_WPA, 0, NULL, 0);
+		wlan_set(ifp, IEEE80211_IOC_AUTHMODE, IEEE80211_AUTH_OPEN, NULL, 0);
 		wlan_set(ifp, IEEE80211_IOC_PRIVACY, 0, NULL, 0);
 		wlan_set(ifp, IEEE80211_IOC_DROPUNENCRYPTED, 0, NULL, 0);
 	}
@@ -364,6 +368,9 @@ pd_wlan_get_status(void *cookie, struct pd_wlan_status *status)
 		status->rssi = noise + rssi / 2;
 		status->noise = noise;
 		status->authorized = (ni->ni_flags & IEEE80211_NODE_AUTH) != 0;
+		// 4 as a threshold is potentially problematic in poor conditions
+		// drop to 3 if this is causing issues. A smarter wifi daemon is on the tracker
+		status->key_refused = !status->authorized && pd_wpa_msg1_count(vap) >= 4;
 	}
 	ieee80211_free_node(ni);
 	return 0;
