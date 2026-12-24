@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # Dual boot: PureDarwin and Raspberry Pi OS on one card
 
-One 64 GB card (62534975488 bytes) with a text menu at power-on. PureDarwin has been started from the menu on the board.
-Raspberry Pi OS has not been re-checked since the last PureDarwin update.
+One 64 GB card (62534975488 bytes) with a text menu at power-on. PureDarwin is the first entry and starts by itself after
+8 seconds. Both systems have been started on the board (2026-12-24).
 
 ## Partitions
 
@@ -35,6 +35,12 @@ hdmi_group=1
 hdmi_mode=4
 enable_uart=1
 ```
+
+## Starting Raspberry Pi OS without a keyboard
+
+Swap the `bootmenu_0` and `bootmenu_1` lines in `boot.cmd`, wrap it with `mkscr.py`, and put the result on partition 1 as
+`boot.scr`, keeping the old one. Every start then goes to Raspberry Pi OS until the old `boot.scr` is put back, which can
+be done from Raspberry Pi OS itself (`/dev/mmcblk0p1`).
 
 ## Making one
 

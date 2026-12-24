@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause -->
 # Darwin 25 on the Raspberry Pi 3B (BCM2837): port notes
 
-Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`. GPU, Ethernet and the console boot are on `pd-arm-pi3b-vc4`, on top of it.
+Branch `pd-arm-pi3b`, based on `main` at `2be95d0e3`. Each later branch is on top of the one before:
+`pd-arm-pi3b-vc4` (GPU, Ethernet, console boot), `pd-arm-pi3b-gpu-video` and `pd-arm-pi3b-native-video` (hardware video),
+`pd-arm-pi3b-perf` (speed and memory).
 
 ## Status in one paragraph
 
@@ -14,6 +16,10 @@ composited on the VideoCore IV; see [VideoCore IV, Ethernet and the console](#vi
 
 On `pd-arm-pi3b-gpu-video` it also plays H.264 video decoded by the VideoCore; see
 [Video and desktop speed](#video-and-desktop-speed-branch-pd-arm-pi3b-gpu-video).
+
+On `pd-arm-pi3b-perf` the VideoCore's display composites the 1080p desktop, window drags run at 52 to 60 frames a second,
+about 350 MiB of memory is free, and scrolling, the login screen and drawing are faster; see the sections from
+[Desktop speed at 1080p](#desktop-speed-at-1080p-branch-pd-arm-pi3b-perf) on. Typing into a large text view is still slow.
 
 ## Real hardware
 
@@ -494,7 +500,7 @@ Measured on the board at 1920x1080 on 2026-12-23, with timing switches `PD_DOCK_
 * AppKit compiles against the headers of the installed WindowServer package, so after `message.h` changes, rebuild that
   package first.
 * A restart can be done without hands: `sudo shutdown -r`, then `sudo /usr/bin/desktop` over SSH (the image logs
-  `user` in by itself).
+  `user` in by itself). To boot to the login screen instead, see [Login screen](#login-screen-branch-pd-arm-pi3b-perf).
 * The vc4 behaviour notes this was steered by were written by a second agent that read the GPL-2.0 Linux driver and
   passed on behaviour only, no code; the implementer read none of it. Its remaining suggestions are not done:
   asynchronous GPU jobs, write-combined buffers, page flipping.
@@ -584,3 +590,59 @@ Building the system library and frameworks at `-O3` was tried and dropped: with 
 `libcommonCrypto` returned zeros and crashed, and `libsystem_c` no longer exported `digittoint`.
 
 On the card the previous binaries are kept as `Onyx2D.prefonts` and `AppKit.prefonts`.
+
+## Scrolling (branch `pd-arm-pi3b-perf`)
+
+A wheel step in System Information or Settings redrew the whole window: every string was laid out twice, preferences
+were read again from disk, and Settings rebuilt its wallpaper banner on every step because the cache key held a
+colour's description. Now:
+
+* AppKit, CoreGraphics and CoreText are compiled with `-O2 -fno-strict-aliasing`. They had no `-O` flag.
+* The two views move the pixels already on screen (`scrollRect:by:`) and draw only the uncovered strip. Wheel steps
+  that queue up behind a draw are taken in one move. The Settings banner is redrawn once scrolling stops.
+* AppKit keeps string sizes, skips strings outside the clip, and looks up each font's name once.
+
+On the board, with a timer scrolling by itself: System Information went from about 2 to 21 steps a second, Settings from
+2 to 13. `PD_NO_COPY_SCROLL=1` turns the pixel copy off; `PD_SETTINGS_TRACE=1` logs Settings' draw times. Activity,
+Disks and Logs were not looked at.
+
+## Login screen (branch `pd-arm-pi3b-perf`)
+
+The Pi image boots to a text console: `nix/arm64.nix` writes `/etc/pd-boot-to-console`. Remove that file to boot to the
+login screen. If `/Library/Preferences/com.apple.loginwindow.plist` names an `autoLoginUser`, that account is logged in
+without asking; move the file away to be asked for the password.
+
+Each key typed into the password field redrew the whole screen and rescaled the wallpaper: about 920 ms a key at 1080p.
+The wallpaper is now built once at screen size and a key redraws the field alone: about 37 ms.
+
+## Dock magnification (branch `pd-arm-pi3b-perf`)
+
+After an app was launched and quit, the Dock stopped magnifying. AppKit told the window server about a window only on
+`-close`, not when it was released. A window's number is its address, so the next window allocated there took over the
+old surface. `-dealloc` now destroys it. On the board, magnification worked after 6 of 6 launch-and-quit cycles.
+
+## Board and GPU names (branch `pd-arm-pi3b-perf`)
+
+`sysctl hw.model` still says `QEMU Virtual ARM64` on the board. About This PureDarwin, Settings, `fastfetch` and System
+Information read the board's name from the firmware's device tree (`pd,board-model`, `pd,board-compatible`) instead,
+and name the GPU from its driver (`PDDRMvc4`). System Information's text report was checked, not its window for this.
+
+## Measuring and testing on the board
+
+There is no DTrace or `sample`. Built-in timers: `PD_DOCK_BENCH=1` (Dock), `PD_TYPE_BENCH=1` (Text Editor types by
+itself), `PD_DRAG_BENCH=1` (Text Editor moves a window).
+
+A rebuilt framework can be tried without installing it: copy its `.framework` directory somewhere such as `/tmp/fix`,
+replace the binary inside, and start a program with `DYLD_FRAMEWORK_PATH=/tmp/fix`. Plain libraries take
+`DYLD_LIBRARY_PATH`. Overriding `libSystem.B.dylib` that way trips an assertion in `dyld` even with an unchanged copy, so
+it says nothing about the library being tested.
+
+Before installing, keep the old binary beside the new one, and put the new one in place with `mv`, not by writing over
+a file that is mapped.
+
+## Not verified on this branch
+
+* The desktop after logging in, with the drawing changes of the last section installed. Settings, System Information
+  and Text Editor drew correctly before the restart, and the board booted to the login screen after it.
+* Menus, window dragging by hand and title buttons with a real pointer under display layers.
+* The speed changes on any board or architecture other than the Pi 3B.
