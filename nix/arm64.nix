@@ -845,6 +845,8 @@ EOF
   pdvideoArm64Build = mkArm64Build ./pkgs/apps/pdvideo.nix {
     src = ../src/Userspace/pdvideo;
     ffmpeg = pdArm64.ffmpeg;
+    audiotoolbox = pdArm64.audiotoolbox;
+    corefoundation = coreFoundationArm64Build;
     wayland = waylandArm64Build;
     waylandScanner = pkgs.wayland-scanner;
     waylandProtocols = pkgs.wayland-protocols;

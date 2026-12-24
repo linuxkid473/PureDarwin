@@ -115,6 +115,13 @@ being sent again on every frame, with single uploads of up to 34 ms.
 Board results are from one Pi 3B on 2026-12-23: numbers were taken over SSH, the rest is what was seen on the screen.
 QEMU has no V3D, no VCHIQ and no video decoder, so none of the hardware paths can be shown there.
 
+### Sound
+
+The headphone jack is `coreaudiod`'s "Headphones" device. There is no kext of its own for it: the firmware's audio
+service (`AUDS`, over VCHIQ) plays what `coreaudiod` sends through `/dev/pdvchiq`, 48 kHz 16-bit stereo, and the volume
+is applied in the mix. `playvideo`'s window plays the film's audio track; its `--cpu`, `--software` and `--fullscreen`
+modes still run `ffplay`/`ffmpeg` with `-an`. HDMI audio is not done.
+
 ### Playing a video
 
 ```bash
@@ -123,8 +130,8 @@ playvideo /Users/Shared/video.mp4
 
 This opens `pdvideo` (branch `pd-arm-pi3b-native-video`), an ordinary window with the film in it and the controls under
 it. The VideoCore decodes H.264 and converts each picture to BGRX at the window's size; the pixels land in a V3D buffer,
-and the compositor gets that buffer as a dma-buf, so the picture is part of the window. There is no sound (the port has
-no audio driver) and no software fallback. The firmware needs memory for decoding: `gpu_mem=128` in `config.txt` (see
+and the compositor gets that buffer as a dma-buf, so the picture is part of the window. The audio track plays through CoreAudio
+(see "Sound" below); there is no software fallback for the picture. The firmware needs memory for decoding: `gpu_mem=128` in `config.txt` (see
 "Display layers" below).
 
 | Control | On screen | Key |

@@ -21,6 +21,7 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../../../src/Userspace/Daemons/coreaudiod
       ../../../src/Frameworks/CoreAudio/PDAudioServer.h
+      ../../../src/Kernel/Extensions/Platform/PDBcm2835VCHIQ/pd_vchiq.h
     ];
   };
 
@@ -31,7 +32,7 @@ stdenv.mkDerivation {
     runHook preBuild
     export DARWIN_SDK_ROOT="${appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
     CC="${darwinCrossToolchain}/bin/${targetTriple}-clang"
-    CFLAGS="-isysroot $DARWIN_SDK_ROOT -F$DARWIN_SDK_ROOT/System/Library/Frameworks -I${libSystem}/usr/include -I${corefoundation}/include -IFrameworks/CoreAudio -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall"
+    CFLAGS="-isysroot $DARWIN_SDK_ROOT -F$DARWIN_SDK_ROOT/System/Library/Frameworks -I${libSystem}/usr/include -I${corefoundation}/include -IFrameworks/CoreAudio -IKernel/Extensions/Platform/PDBcm2835VCHIQ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall"
     LDFLAGS="-isysroot $DARWIN_SDK_ROOT -fuse-ld=${nativeLd}/bin/ld -nostdlib -Wl,-Z -L${libSystem}/usr/lib -L${corefoundation}/usr/lib -F${iokit}/System/Library/Frameworks -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib -Wl,-dylinker_install_name,/usr/lib/dyld -Wl,-platform_version,macos,26.5,26.5"
     $CC $CFLAGS -c Userspace/Daemons/coreaudiod/coreaudiod.c -o coreaudiod.o
     $CC $LDFLAGS -o coreaudiod coreaudiod.o -framework IOKit -lCoreFoundation -lSystem

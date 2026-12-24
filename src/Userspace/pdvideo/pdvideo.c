@@ -5,7 +5,7 @@
  * An ordinary Wayland window. The VideoCore decodes H.264 and converts each picture to BGRX at the window's size,
  * the pixels land in a V3D buffer object, and the compositor gets that buffer as a dma-buf: the picture is part of
  * the window, so it moves, overlaps, minimises and resizes like any other. The controls are drawn under the picture
- * in the same buffer. There is no sound (the port has no audio driver) and no software fallback.
+ * in the same buffer. The audio track plays through CoreAudio (audio.c). There is no software fallback.
  *
  * Keys: space pause, left/right 10 s, up/down 60 s, home the start, f full screen, q or Esc quit.
  */
@@ -36,6 +36,7 @@
 #include "xdg-decoration-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
+#include "audio.h"
 #include "mmal.h"
 
 #define RENDER_NODE	"/dev/dri/renderD128"
@@ -499,9 +500,10 @@ static void set_paused(bool paused)
 	if (p.paused == paused)
 		return;
 	p.paused = paused;
-	if (paused)
+	if (paused) {
+		audio_stop();
 		p.playing_total += now - p.playing_since;
-	else
+	} else
 		p.playing_since = now;
 	p.clock_wall = 0; /* the clock starts again at the next picture */
 	redraw_bar();
@@ -521,6 +523,7 @@ static int seek(int64_t target)
 	if (avformat_seek_file(p.format, -1, forward ? ts - 500000 : INT64_MIN, ts, forward ? INT64_MAX : ts, 0) < 0 &&
 	    av_seek_frame(p.format, -1, ts, AVSEEK_FLAG_BACKWARD) < 0)
 		return 0;
+	audio_stop();
 	av_bsf_flush(p.bsf);
 	av_packet_unref(p.packet);
 	p.have_packet = p.file_done = false;
@@ -613,6 +616,8 @@ static int64_t advance(void)
 	if (!p.clock_wall) {
 		p.clock_wall = now;
 		p.clock_pts = p.current.pts;
+		if (!p.paused)
+			audio_play(p.current.pts);
 	}
 	if (p.show_one) {
 		p.show_one = false;
@@ -994,6 +999,7 @@ int main(int argc, char **argv)
 		return 1;
 	if (fullscreen)
 		toggle_fullscreen();
+	audio_open(path, p.start);
 	p.began = p.playing_since = reported = now_us();
 
 	while (!p.quit && !interrupted) {
@@ -1015,6 +1021,7 @@ int main(int argc, char **argv)
 		}
 	}
 	report();
+	audio_close();
 	mmal_close(p.mmal);
 	wl_display_disconnect(p.display);
 	return p.quit || interrupted ? 0 : 1;

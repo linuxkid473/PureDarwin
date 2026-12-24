@@ -12,6 +12,8 @@
 , waylandScanner
 , waylandProtocols
 , libdrm
+, audiotoolbox
+, corefoundation
 , src ? ../../../src/Userspace/pdvideo
 , targetTriple ? "arm64-apple-darwin20.4"
 }:
@@ -42,14 +44,17 @@ stdenv.mkDerivation {
         -fno-stack-protector -O2 -Wall \
         -I. -I${../../../src/Kernel/Extensions/Platform/PDBcm2835VCHIQ} \
         -I${../../../src/Kernel/Extensions/Graphics/PDDRMvc4/include/uapi/drm} -I${libdrm}/include/libdrm \
-        -I${ffmpeg}/usr/include -I${wayland}/include -I${libSystem}/usr/include \
+        -I${ffmpeg}/usr/include -I${audiotoolbox}/usr/include -I${corefoundation}/include \
+        -I${wayland}/include -I${libSystem}/usr/include \
         -c "$f" -o "''${f%.c}.o"
     done
     $cc -isysroot "$SDK" -mmacosx-version-min=26.5 -fuse-ld=${nativeLd}/bin/ld -nostdlib \
       -L${libSystem}/usr/lib -L${ffmpeg}/usr/lib -L${wayland}/lib \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
       -Wl,-platform_version,macos,26.5,26.5 \
-      *.o -lavformat -lavcodec -lavutil -lwayland-client -lSystem -o pdvideo
+      -F${audiotoolbox}/System/Library/Frameworks -framework AudioToolbox \
+      -L${corefoundation}/usr/lib -lCoreFoundation \
+      *.o -lavformat -lavcodec -lswresample -lavutil -lwayland-client -lSystem -o pdvideo
     ${nativeMesonTools}/bin/install_name_tool -change @rpath/libwayland-client.0.dylib \
       /usr/lib/libwayland-client.0.dylib pdvideo
     ${ldid}/bin/ldid -S pdvideo

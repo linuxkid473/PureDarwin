@@ -25,12 +25,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "PDAudioServer.h"
+#include "pd_vchiq.h"
 
 // IOAudioFamily's user client ABI (IOAudioTypes.h)
 enum {
@@ -112,6 +114,9 @@ struct engine {
     bool pipe;
     int pipeFd;
     uint64_t pipeStart;
+    // the Raspberry Pi's headphone jack: the VideoCore plays what it is sent, pipeStart follows its progress
+    bool vchiq;
+    int vchiqFd;
 };
 
 struct client {
@@ -562,7 +567,7 @@ static void setEngineRunning(struct engine *e, bool run)
 
     if (run == e->running)
         return;
-    if (e->pipe) {
+    if (e->pipe || e->vchiq) {
         e->pipeStart = mach_absolute_time();
         goto changed;
     }
@@ -602,7 +607,7 @@ static void enginePosition(struct engine *e, uint64_t *loopStartFrame, uint64_t 
     uint32_t loop;
     uint64_t t;
 
-    if (e->pipe) {
+    if (e->pipe || e->vchiq) {
         *loopStartFrame = 0;
         *loopTime = e->pipeStart;
         return;
@@ -787,12 +792,167 @@ static void *pipeThread(struct engine *e)
     return NULL;
 }
 
+static void engineLeavingLocked(struct engine *e);
+
+// the VideoCore firmware's audio service, "AUDS" over VCHIQ: the Raspberry Pi's headphone jack. The messages are those of
+// Broadcom's vc_vchi_audioserv_defs.h (BSD licence) as FreeBSD's bcm2835_audio.c uses them
+enum {
+    kAudsResult = 0,
+    kAudsComplete = 1,
+    kAudsConfig = 2,
+    kAudsControl = 3,
+    kAudsOpen = 4,
+    kAudsStart = 6,
+    kAudsStop = 7,
+    kAudsWrite = 8,
+    kAudsDestHeadphones = 1,
+};
+
+struct auds_msg {
+    int32_t type;
+    uint32_t arg[3];
+    uint16_t silence, maxPacket;
+};
+
+// the most one message to the service carries through /dev/pdvchiq
+#define AUDS_PACKET 512
+// periods queued ahead in the firmware, 64 ms at 48 kHz: the video player's transfers hold the channel for a while
+#define AUDS_PERIODS 6
+
+static bool vchiqSend(int fd, const void *data, uint32_t len)
+{
+    struct pdvchiq_io io = { .buf = (uint64_t)(uintptr_t)data, .len = len, .timeout_ms = 500 };
+
+    return ioctl(fd, PDVCHIQ_SEND, &io) == 0;
+}
+
+static bool audsCommand(int fd, int32_t type, uint32_t a, uint32_t b, uint32_t c)
+{
+    struct auds_msg m = { .type = type, .arg = { a, b, c } };
+
+    return vchiqSend(fd, &m, sizeof(m));
+}
+
+// takes what the service has sent, without waiting: returns the bytes it says it has played
+static uint32_t audsReceive(int fd)
+{
+    uint8_t buf[AUDS_PACKET];
+    uint32_t played = 0;
+
+    for (;;) {
+        struct pdvchiq_io io = { .buf = (uint64_t)(uintptr_t)buf, .len = sizeof(buf), .timeout_ms = 0 };
+        struct auds_msg m = { 0 };
+
+        if (ioctl(fd, PDVCHIQ_RECV, &io) != 0)
+            return played;
+        memcpy(&m, buf, io.len < sizeof(m) ? io.len : sizeof(m));
+        if (m.type == kAudsComplete)
+            played += m.arg[0] & 0xffff;
+        else if (m.type == kAudsResult && m.arg[0] != 0)
+            fprintf(stderr, "coreaudiod: the audio service refused a message: %d\n", (int)m.arg[0]);
+    }
+}
+
+static bool audsWrite(int fd, const int16_t *samples, uint32_t bytes)
+{
+    struct auds_msg m = { .type = kAudsWrite, .arg = { bytes, 0, 0 }, .maxPacket = AUDS_PACKET };
+    const uint8_t *p = (const uint8_t *)samples;
+
+    if (!vchiqSend(fd, &m, sizeof(m)))
+        return false;
+    while (bytes) {
+        uint32_t n = bytes < AUDS_PACKET ? bytes : AUDS_PACKET;
+
+        if (!vchiqSend(fd, p, n))
+            return false;
+        p += n;
+        bytes -= n;
+    }
+    return true;
+}
+
+static void *vchiqThread(struct engine *e)
+{
+    int16_t samples[PERIOD_FRAMES * 2];
+    uint64_t sent = 0, played = 0, progress = 0, lastDrop = 0;
+    mach_timebase_info_data_t tb;
+
+    mach_timebase_info(&tb);
+    for (;;) {
+        pthread_mutex_lock(&sLock);
+        while (!anyPlaying(e)) {
+            struct timespec idle;
+
+            if (e->running) {
+                // what is queued still plays out
+                (void)audsCommand(e->vchiqFd, kAudsStop, 1, 0, 0);
+                setEngineRunning(e, false);
+            }
+            clock_gettime(CLOCK_REALTIME, &idle);
+            idle.tv_nsec += 10 * 1000 * 1000;
+            if (idle.tv_nsec >= 1000000000) {
+                idle.tv_sec++;
+                idle.tv_nsec -= 1000000000;
+            }
+            pthread_cond_timedwait(&sClientsChanged, &sLock, &idle);
+        }
+        bool start = !e->running;
+        setEngineRunning(e, true);
+        pthread_mutex_unlock(&sLock);
+
+        uint64_t now = mach_absolute_time();
+        if (start) {
+            (void)audsReceive(e->vchiqFd);
+            sent = played = 0;
+            progress = now;
+            if (!audsCommand(e->vchiqFd, kAudsStart, 0, 0, 0))
+                break;
+        }
+        uint32_t done = audsReceive(e->vchiqFd) / (2 * sizeof(int16_t));
+        if (done) {
+            played = played + done > sent ? sent : played + done;
+            progress = now;
+        } else if ((now - progress) * tb.numer / tb.denom > 500000000ull) {
+            // the firmware stopped answering: start the count over rather than wait for ever
+            if ((now - lastDrop) * tb.numer / tb.denom > 5000000000ull) {
+                fprintf(stderr, "coreaudiod: %s plays nothing, %llu frames queued\n", e->info.name,
+                        (unsigned long long)(sent - played));
+                lastDrop = now;
+            }
+            played = sent;
+            progress = now;
+        }
+
+        while (sent - played < AUDS_PERIODS * PERIOD_FRAMES) {
+            pthread_mutex_lock(&sLock);
+            e->pipeStart = now - (uint64_t)(e->ticksPerFrame * played);
+            mixClients(e, sent);
+            pthread_mutex_unlock(&sLock);
+            for (uint32_t s = 0; s < PERIOD_FRAMES * 2; s++)
+                samples[s] = (int16_t)(e->mix->fData[s] * 32767.0f);
+            if (!audsWrite(e->vchiqFd, samples, sizeof(samples)))
+                goto failed;
+            sent += PERIOD_FRAMES;
+        }
+        mach_wait_until(mach_absolute_time() + (uint64_t)(e->ticksPerFrame * PERIOD_FRAMES / 2));
+    }
+failed:
+    fprintf(stderr, "coreaudiod: sending to the audio service failed: %s\n", strerror(errno));
+    pthread_mutex_lock(&sLock);
+    setEngineRunning(e, false);
+    engineLeavingLocked(e);
+    pthread_mutex_unlock(&sLock);
+    return NULL;
+}
+
 static void *ioThread(void *arg)
 {
     struct engine *e = arg;
 
     if (e->pipe)
         return pipeThread(e);
+    if (e->vchiq)
+        return vchiqThread(e);
     uint64_t next = 0;
     bool primed = false;
     // three periods of slack past the family's offset: a late wakeup, or the jump in the head estimate when a
@@ -1095,6 +1255,96 @@ static void pipeOutputAdd(void)
         what |= kPDAudioChangedDefaults;
     broadcastLocked(what);
     pthread_mutex_unlock(&sLock);
+}
+
+// the headphone jack of a Raspberry Pi, where PDBcm2835VCHIQ serves /dev/pdvchiq. The kext makes the node from a thread of
+// its own, so early in a boot it may not be there yet
+static bool vchiqOutputOpen(void)
+{
+    struct pdvchiq_open open_ = { .fourcc = PDVCHIQ_FOURCC('A', 'U', 'D', 'S'), .version = 2, .version_min = 1 };
+    struct engine *e = NULL;
+    mach_timebase_info_data_t tb;
+    int fd = open(PDVCHIQ_DEVICE, O_RDWR | O_CLOEXEC);
+
+    if (fd < 0)
+        return false;
+    if (ioctl(fd, PDVCHIQ_OPEN, &open_) != 0 || !audsCommand(fd, kAudsOpen, 0, 0, 0) ||
+        !audsCommand(fd, kAudsConfig, 2, 48000, 16) ||
+        // full level: the volume is applied in the mix
+        !audsCommand(fd, kAudsControl, 0, kAudsDestHeadphones, 0)) {
+        fprintf(stderr, "coreaudiod: the firmware's audio service did not open: %s\n", strerror(errno));
+        close(fd);
+        return true;
+    }
+    pthread_mutex_lock(&sLock);
+    for (int i = 0; i < kPDAudioMaxDevices && !e; i++) {
+        if (!sEngines[i].used)
+            e = &sEngines[i];
+    }
+    vm_address_t mix = 0;
+    size_t mixSize = round_page(sizeof(buffer_descriptor) + (size_t)PERIOD_FRAMES * 2 * sizeof(float));
+    if (!e || vm_allocate(mach_task_self(), &mix, mixSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        pthread_mutex_unlock(&sLock);
+        close(fd);
+        return true;
+    }
+    memset(e, 0, sizeof(*e));
+    e->vchiq = true;
+    e->vchiqFd = fd;
+    e->rate = 48000;
+    e->channels = 2;
+    e->bufferFrames = AUDS_PERIODS * PERIOD_FRAMES;
+    e->mix = (buffer_descriptor *)mix;
+    e->mixSize = mixSize;
+    mach_timebase_info(&tb);
+    e->ticksPerFrame = 1e9 / e->rate * tb.denom / tb.numer;
+    strlcpy(e->info.uid, "BCM2835Headphones", sizeof(e->info.uid));
+    strlcpy(e->info.name, "Headphones", sizeof(e->info.name));
+    strlcpy(e->info.manufacturer, "Raspberry Pi", sizeof(e->info.manufacturer));
+    e->info.flags = kPDAudioDeviceHasOutput;
+    e->info.sampleRate = e->rate;
+    e->info.outputChannels = e->channels;
+    e->info.latencyFrames = AUDS_PERIODS * PERIOD_FRAMES;
+    e->info.volume = 0.75f;
+    e->info.id = idForUID(e->info.uid);
+
+    CFMutableDictionaryRef p = devicePrefs(e->info.uid, false);
+    CFNumberRef vol = p ? CFDictionaryGetValue(p, CFSTR("Volume")) : NULL;
+    CFBooleanRef mute = p ? CFDictionaryGetValue(p, CFSTR("Mute")) : NULL;
+    if (vol && CFGetTypeID(vol) == CFNumberGetTypeID())
+        CFNumberGetValue(vol, kCFNumberFloat32Type, &e->info.volume);
+    if (mute && CFGetTypeID(mute) == CFBooleanGetTypeID())
+        e->info.mute = CFBooleanGetValue(mute);
+
+    e->used = true;
+    fprintf(stderr, "coreaudiod: %s through the VideoCore, %u Hz, %u channels\n", e->info.name, e->rate, e->channels);
+    startIOThread(e);
+    uint32_t what = kPDAudioChangedDevices;
+    if (chooseDefaultsLocked())
+        what |= kPDAudioChangedDefaults;
+    broadcastLocked(what);
+    pthread_mutex_unlock(&sLock);
+    return true;
+}
+
+static void *vchiqWaitThread(void *arg)
+{
+    for (int i = 0; i < 120 && !vchiqOutputOpen(); i++)
+        usleep(500 * 1000);
+    return NULL;
+}
+
+static void vchiqOutputAdd(void)
+{
+    pthread_t thread;
+
+    // only the Pi's firmware has the service: its device tree node is what says the node will come
+    io_service_t vchiq = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("PDBcm2835VCHIQ"));
+    if (!vchiq)
+        return;
+    IOObjectRelease(vchiq);
+    if (!vchiqOutputOpen() && pthread_create(&thread, NULL, vchiqWaitThread, NULL) == 0)
+        pthread_detach(thread);
 }
 
 // the device leaves the table and the defaults move on as soon as the engine starts terminating, the
@@ -1412,6 +1662,7 @@ int main(void)
                                      (void *)1, &arrived);
     enginesMatched((void *)1, arrived);
     pipeOutputAdd();
+    vchiqOutputAdd();
     if (!sDefaultOutput) {
         pthread_mutex_lock(&sLock);
         addHostOutput();
