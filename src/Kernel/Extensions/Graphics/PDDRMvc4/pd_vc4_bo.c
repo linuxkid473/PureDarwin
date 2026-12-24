@@ -11,7 +11,7 @@
 #include "../../../fbsdkpi/pd_dri_cdev.h"
 
 extern int (*pd_drm_mmap_pages)(struct linux_file *filp, off_t offset, size_t size, int prot,
-    uint32_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg);
+    uint64_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg);
 
 // A small region taken while the driver attaches, for the buffers every job makes, so that those can be had however
 // fragmented memory has become. What does not fit is allocated on its own and given back when freed, up to
@@ -243,7 +243,7 @@ mmap_release(void *arg)
 
 static int
 pd_vc4_mmap_pages(struct linux_file *filp, off_t offset, size_t size, int prot,
-    uint32_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg)
+    uint64_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg)
 {
 	struct drm_file *file = filp->private_data;
 	struct drm_device *dev = file->minor->dev;
