@@ -100,6 +100,15 @@
     waylandScanner = null;
     xkbcommon = null;
   };
+  pdglwin = callPackage ../../pkgs/gpu/pdglwin.nix {
+    src = ../../../src/Userspace/Tests/pdglwin;
+    nativeMesonTools = self.nativeMesonToolsDir;
+    appleSdk = pkgs.appleSdk;
+    mesa = self.mesaNox;
+    openglFramework = self.openglFrameworkNox;
+    waylandScanner = pkgs.wayland-scanner;
+    waylandProtocols = pkgs.wayland-protocols;
+  };
   metal-pd = callPackage ../../pkgs/gpu/metal-pd.nix {
     vulkanHeaders = pkgs.vulkan-headers;
     inherit (pkgs) spirv-headers glm stb xxd;

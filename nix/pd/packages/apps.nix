@@ -264,6 +264,13 @@
     mesa = self.mesaNox;
     inherit (pkgs) fetchFromGitHub cmake ninja pkg-config;
   };
+  supertux = callPackage ../../pkgs/apps/supertux.nix {
+    nativeMesonTools = self.nativeMesonToolsDir;
+    appleSdk = pkgs.appleSdk;
+    freetype = self.freetype2;
+    mesa = self.mesaNox;
+    inherit (pkgs) cmake ninja pkg-config superTux physfs fmt glm SDL2_image libogg libvorbis;
+  };
   ffmpeg = callPackage ../../pkgs/apps/ffmpeg.nix {
     nativeMesonTools = self.nativeMesonToolsDir;
     appleSdk = pkgs.appleSdk;
