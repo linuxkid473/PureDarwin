@@ -195,6 +195,22 @@ static const uint32_t formats[] = { FORMAT_XRGB8888, FORMAT_ARGB8888 };
 static const uint64_t modifiers[] = { MOD_INVALID, MOD_LINEAR };
 #define TABLE_ENTRIES (ARRAY_LENGTH(formats) * ARRAY_LENGTH(modifiers))
 
+// where the VideoCore composites the windows (layers_vc4.h) the CPU reads each frame from the client's buffer, so the
+// client is offered nothing but linear: the first of the modifiers that is advertised
+static size_t
+first_modifier(void)
+{
+	const char *layers = getenv("ARGON_LAYERS");
+
+	return layers && !strcmp(layers, "1") ? 1 : 0;
+}
+
+static size_t
+table_entries(void)
+{
+	return ARRAY_LENGTH(formats) * (ARRAY_LENGTH(modifiers) - first_modifier());
+}
+
 static struct {
 	int fd;
 	uint32_t size;
@@ -227,7 +243,7 @@ send_feedback(struct wl_client *client, struct wl_resource *resource, uint32_t i
 	wl_array_init(&indices);
 	if (wl_array_add(&device, sizeof(dev_t)))
 		memcpy(device.data, &feedback.device, sizeof(dev_t));
-	for (uint16_t i = 0; i < TABLE_ENTRIES; i++) {
+	for (uint16_t i = 0; i < table_entries(); i++) {
 		uint16_t *index = wl_array_add(&indices, sizeof(*index));
 
 		if (index)
@@ -278,7 +294,7 @@ make_format_table(void)
 	if (feedback.fd >= 0)
 		return true;
 	for (size_t i = 0; i < ARRAY_LENGTH(formats); ++i)
-		for (size_t m = 0; m < ARRAY_LENGTH(modifiers); ++m) {
+		for (size_t m = first_modifier(); m < ARRAY_LENGTH(modifiers); ++m) {
 			table[n].format = formats[i];
 			table[n].pad = 0;
 			table[n++].modifier = modifiers[m];
@@ -288,12 +304,13 @@ make_format_table(void)
 	if (fd < 0)
 		return false;
 	unlink(path);
-	if (write(fd, table, sizeof(table)) != (ssize_t)sizeof(table)) {
+	const size_t bytes = n * sizeof(table[0]);
+	if (write(fd, table, bytes) != (ssize_t)bytes) {
 		close(fd);
 		return false;
 	}
 	feedback.fd = fd;
-	feedback.size = sizeof(table);
+	feedback.size = bytes;
 	return true;
 }
 
@@ -314,7 +331,7 @@ bind_dmabuf(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 		return;
 	for (size_t i = 0; i < ARRAY_LENGTH(formats); ++i) {
 		if (version >= 3) {
-			for (size_t m = 0; m < ARRAY_LENGTH(modifiers); ++m)
+			for (size_t m = first_modifier(); m < ARRAY_LENGTH(modifiers); ++m)
 				zwp_linux_dmabuf_v1_send_modifier(resource, formats[i], modifiers[m] >> 32, modifiers[m] & 0xffffffff);
 		} else
 			zwp_linux_dmabuf_v1_send_format(resource, formats[i]);

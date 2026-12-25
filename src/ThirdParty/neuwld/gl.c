@@ -14,6 +14,11 @@
 #include <string.h>
 #include <stdarg.h>
 #include <strings.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 
 // EGL and GL load on first use: libgallium is large, and a CPU-composited session must not wait for it at launch
@@ -751,10 +756,79 @@ struct gl_dmabuf {
 	struct gl_renderer *renderer;
 	EGLImageKHR image;
 	GLuint texture;
+	// a linear buffer's own descriptor, until the CPU asks for its pixels, and then where they are
+	int fd;
+	uint32_t offset;
+	void *pages;
+	size_t size;
 };
 
-static bool dmabuf_map(struct buffer *buffer) { return false; }
-static bool dmabuf_unmap(struct buffer *buffer) { return true; }
+// Uapi layouts from drm.h and vc4_drm.h (MIT)
+struct drm_version_args { int major, minor, patch; size_t name_len; char *name; size_t date_len; char *date; size_t desc_len; char *desc; };
+struct drm_gem_close_args { uint32_t handle, pad; };
+struct drm_prime_args { uint32_t handle, flags; int32_t fd; };
+struct drm_vc4_mmap_args { uint32_t handle, flags; uint64_t offset; };
+#define DRM_VERSION_IOCTL	_IOWR('d', 0x00, struct drm_version_args)
+#define DRM_GEM_CLOSE_IOCTL	_IOW('d', 0x09, struct drm_gem_close_args)
+#define DRM_FD_TO_HANDLE_IOCTL	_IOWR('d', 0x2e, struct drm_prime_args)
+#define DRM_VC4_MMAP_IOCTL	_IOWR('d', 0x44, struct drm_vc4_mmap_args)
+
+// the render node, for buffers the CPU reads, or -1 when it is not vc4's: only there is a mapping of a client's
+// buffer cached, and kept in step with the GPU by the driver
+static int vc4_node(const struct gl_renderer *r)
+{
+	static int node=-2;
+	char name[16]="";
+	struct drm_version_args version={ .name_len=sizeof(name)-1, .name=name };
+
+	if(node!=-2) return node;
+	node=-1;
+	if(strncmp(r->device,"/dev/dri/renderD",16)) return -1;
+	int fd=open(r->device,O_RDWR|O_CLOEXEC);
+	if(fd<0) return -1;
+	if(ioctl(fd,DRM_VERSION_IOCTL,&version)==0 && !strcmp(name,"vc4")) node=fd;
+	else close(fd);
+	return node;
+}
+
+// The client's frame where the GPU left it. The mapping holds the buffer, so the handle can go at once
+static bool dmabuf_map(struct buffer *buffer)
+{
+	struct gl_dmabuf *d=(struct gl_dmabuf *)buffer;
+
+	if(!d->pages) {
+		struct drm_prime_args prime={ .fd=d->fd };
+		struct drm_vc4_mmap_args map={ 0 };
+		const int node=d->fd<0 ? -1 : vc4_node(d->renderer);
+
+		if(node<0 || ioctl(node,DRM_FD_TO_HANDLE_IOCTL,&prime)!=0) return false;
+		map.handle=prime.handle;
+		d->size=(size_t)d->offset+(size_t)d->base.base.pitch*d->base.base.height;
+		void *pages=MAP_FAILED;
+		if(ioctl(node,DRM_VC4_MMAP_IOCTL,&map)==0)
+			pages=mmap(NULL,d->size,PROT_READ,MAP_SHARED,node,(off_t)map.offset);
+		const int error=errno;
+		struct drm_gem_close_args gem={ .handle=prime.handle };
+		ioctl(node,DRM_GEM_CLOSE_IOCTL,&gem);
+		// asked once: the callers have another way
+		close(d->fd);
+		d->fd=-1;
+		if(pages==MAP_FAILED) {
+			dmabuf_trace("neuwld: a client dma-buf of %zu bytes does not map: %s\n",d->size,strerror(error));
+			return false;
+		}
+		d->pages=pages;
+	}
+	buffer->base.map=(char *)d->pages+d->offset;
+	return true;
+}
+
+static bool dmabuf_unmap(struct buffer *buffer)
+{
+	// the pages stay for the next frame drawn into this buffer
+	buffer->base.map=NULL;
+	return true;
+}
 
 static void dmabuf_destroy(struct buffer *buffer)
 {
@@ -768,6 +842,8 @@ static void dmabuf_destroy(struct buffer *buffer)
 		eglMakeCurrent(d->renderer->display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
 	}
 	if(d->image!=EGL_NO_IMAGE_KHR && destroy_image) destroy_image(d->renderer->display,d->image);
+	if(d->pages) munmap(d->pages,d->size);
+	if(d->fd>=0) close(d->fd);
 	free(d);
 }
 
@@ -1677,6 +1753,8 @@ EXPORT struct wld_buffer *wld_gl_import_dmabuf(struct wld_renderer *base, int fd
 	memcpy(plain,attr,sizeof(attr));
 	plain[12]=EGL_NONE;
 	d->renderer=r;
+	d->fd=-1;
+	d->offset=offset;
 	d->image=create_image(r->display,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,named ? attr : plain);
 	if(d->image==EGL_NO_IMAGE_KHR) {
 		dmabuf_trace("neuwld: no EGLImage for a client dma-buf %ux%u fourcc %x modifier %llx pitch %u offset %u, egl 0x%x\n",width,height,format,
@@ -1716,6 +1794,8 @@ EXPORT struct wld_buffer *wld_gl_import_dmabuf(struct wld_renderer *base, int fd
 	}
 	eglMakeCurrent(r->display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
 	buffer_initialize(&d->base,&gl_dmabuf_impl,width,height,format==0x34325258 ? WLD_FORMAT_XRGB8888 : WLD_FORMAT_ARGB8888,pitch);
+	// rows the CPU can read: the display layers are composed from them
+	if(modifier==0) d->fd=fcntl(fd,F_DUPFD_CLOEXEC,0);
 	return &d->base.base;
 }
 
