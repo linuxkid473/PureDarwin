@@ -136,6 +136,8 @@ stdenv.mkDerivation rec {
 
   postPatch = ''
     patchShebangs .
+  '' + lib.optionalString withVc4Drm ''
+    patch -p1 < ${./mesa-vc4-darwin.patch}
   '' + lib.optionalString (withAsahiDrm || withMsmDrm) ''
     # Honeykrisp and Turnip use DRM image modifiers, from the vulkan runtime's vk_image: without it on Darwin
     # vk_common_GetImageDrmFormatModifierPropertiesEXT is missing, its weak entry point binds to NULL, and the

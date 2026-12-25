@@ -1,0 +1,62 @@
+diff -ru a/src/gallium/drivers/vc4/vc4_bufmgr.c b/src/gallium/drivers/vc4/vc4_bufmgr.c
+--- a/src/gallium/drivers/vc4/vc4_bufmgr.c	2026-12-25 15:48:54.408760710 +1100
++++ b/src/gallium/drivers/vc4/vc4_bufmgr.c	2026-12-25 15:48:54.409955921 +1100
+@@ -655,6 +655,20 @@
+         return bo->map;
+ }
+ 
++/* PureDarwin: the CPU is done with a tiled texture. PDDRMvc4 maintains the CPU
++ * caches over every buffer of a job that is mapped, all of its pages, and a
++ * texture is read by hundreds of jobs for each time it is written: a game's
++ * cost 8 ms a frame. Small ones are not worth the mapping calls.
++ */
++void
++vc4_bo_written(struct vc4_bo *bo)
++{
++        if (bo->map == NULL || !bo->private || bo->size < 16 * 1024)
++                return;
++        munmap(bo->map, bo->size);
++        bo->map = NULL;
++}
++
+ void *
+ vc4_bo_map(struct vc4_bo *bo)
+ {
+diff -ru a/src/gallium/drivers/vc4/vc4_bufmgr.h b/src/gallium/drivers/vc4/vc4_bufmgr.h
+--- a/src/gallium/drivers/vc4/vc4_bufmgr.h	2026-12-25 15:48:54.409054628 +1100
++++ b/src/gallium/drivers/vc4/vc4_bufmgr.h	2026-12-25 15:48:54.409888005 +1100
+@@ -132,6 +132,8 @@
+ 
+ void *
+ vc4_bo_map_unsynchronized(struct vc4_bo *bo);
++void
++vc4_bo_written(struct vc4_bo *bo);
+ 
+ bool
+ vc4_bo_wait(struct vc4_bo *bo, uint64_t timeout_ns, const char *reason);
+diff -ru a/src/gallium/drivers/vc4/vc4_resource.c b/src/gallium/drivers/vc4/vc4_resource.c
+--- a/src/gallium/drivers/vc4/vc4_resource.c	2026-12-25 15:48:54.408308417 +1100
++++ b/src/gallium/drivers/vc4/vc4_resource.c	2026-12-25 15:48:54.409696712 +1100
+@@ -83,12 +83,13 @@
+                 struct vc4_resource_slice *slice = &rsc->slices[ptrans->level];
+ 
+                 if (ptrans->usage & PIPE_MAP_WRITE) {
+-                        vc4_store_tiled_image(rsc->bo->map + slice->offset +
++                        vc4_store_tiled_image(vc4_bo_map_unsynchronized(rsc->bo) + slice->offset +
+                                               ptrans->box.z * rsc->cube_map_stride,
+                                               slice->stride,
+                                               trans->map, ptrans->stride,
+                                               slice->tiling, rsc->cpp,
+                                               &ptrans->box);
++                        vc4_bo_written(rsc->bo);
+                 }
+                 free(trans->map);
+         }
+@@ -282,6 +283,7 @@
+                               (void *)data, stride,
+                               slice->tiling, rsc->cpp,
+                               box);
++        vc4_bo_written(rsc->bo);
+ }
+ 
+ static void
