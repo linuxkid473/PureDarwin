@@ -27,6 +27,7 @@ stdenv.mkDerivation {
 
     mkdir -p vterm objs
     tar xzf ${libvterm} -C vterm --strip-components=1
+    patch -p1 -d vterm < ${./patches/libvterm-ring-scroll.patch}
     source ${../../lib/pcc.sh}
     for f in vterm/src/*.c; do
       pcc $cc $common -std=c99 -Ivterm/include -c "$f" -o "objs/vterm_$(basename "$f" .c).o"

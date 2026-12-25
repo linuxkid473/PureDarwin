@@ -614,6 +614,34 @@ On the board, with a timer scrolling by itself: System Information went from abo
 2 to 13. `PD_NO_COPY_SCROLL=1` turns the pixel copy off; `PD_SETTINGS_TRACE=1` logs Settings' draw times. Activity,
 Disks and Logs were not looked at.
 
+## Wheel scrolling, selection and terminal output
+
+Measured on the board at 1920x1080 on 2026-12-25 with injected wheel and mouse events, Terminal and Text Editor
+maximised.
+
+| | Before | After |
+|---|---|---|
+| Terminal, redraw of the whole 244x68 grid | about 350 ms | 35 to 45 ms |
+| Terminal, redraw for one wheel step | the whole grid | 5 to 7 ms |
+| Terminal, selection drag, frames while dragging | about 2 a second | about 30 |
+| Terminal, `seq 2000` | 6.0 s | 1.3 s |
+| libvterm, one line of output | 1.05 ms | 0.15 ms |
+| Text Editor, processor time for 40 wheel notches in a second | 10.7 s | 1.9 s |
+
+* Terminal draws runs of ASCII as glyphs, not one laid out string per run. It redraws the rows whose contents differ
+  from what is on screen, and moves the pixels of rows that only moved. Output is looked at 30 times a second at most.
+* libvterm is patched (`nix/pkgs/apps/patches/libvterm-ring-scroll.patch`): a full screen scroll turns a ring of rows
+  and moves no cells.
+* AppKit draws invalid rectangles that lie far apart one at a time, `NSLayoutManager` leaves out the runs outside what
+  is redrawn, and wheel notches that queue behind a draw are taken in one move.
+* The compositor composes a band on four cores, with NEON, and sends it from a second thread while the next is
+  composed.
+* `PD_TERM_TRACE=1` logs Terminal's draw times.
+
+Still not 60 frames a second: a change to a whole 1920x1080 window takes the compositor about 50 ms, so a maximised
+window scrolls at up to about 20 frames a second. Text Editor finishes about 2 s behind a fast flick of the wheel, and
+takes about a minute to open a 3000 line file. **Not tried with a real mouse.**
+
 ## Login screen (branch `pd-arm-pi3b-perf`)
 
 The Pi image boots to a text console: `nix/arm64.nix` writes `/etc/pd-boot-to-console`. Remove that file to boot to the

@@ -1985,8 +1985,16 @@ static inline void _appendRectToCache(NSLayoutManager *self,NSRect rect){
 
     BOOL checkTemporaryAttributesUsage = [_delegate respondsToSelector:@selector(layoutManager:shouldUseTemporaryAttributes:forDrawingToScreen:atCharacterIndex:effectiveRange:)];
 
+    // a redraw of a narrow or short part of the view, such as the column a scroller floats over, leaves out the runs
+    // that do not reach into it
+    BOOL cull = [[NSGraphicsContext currentContext] isFlipped];
+    NSRect clip = NSRectFromCGRect(CGContextGetClipBoundingBox([[NSGraphicsContext currentContext] graphicsPort]));
+
         // Iterate over the glyph fragments (which identify runs of common attributes)
         while (NSNextRangeEnumeratorEntry(&state,&range,(void **)&fragment)) {
+        // room to spare for slanted and overhanging glyphs
+        if (cull && !NSIntersectsRect(NSInsetRect(NSOffsetRect(fragment->usedRect, origin.x, origin.y), -16, -8), clip))
+            continue;
 
 #if DEBUG_LM_DRAWGLYPHSFORGLYPHRANGE
         NSLog(@"    looking at range: %@", NSStringFromRange(range));

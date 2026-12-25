@@ -12,6 +12,7 @@
 #include <sys/time.h>
 
 #include <errno.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -179,6 +180,15 @@ static VTermModifier modifiersForEvent(NSEvent *event)
         [faces[i] retain];
         [_fonts[i] release];
         _fonts[i] = faces[i] != nil ? faces[i] : [font retain];
+
+        UniChar printable[95];
+        for (int c = 0; c < 95; c++)
+            printable[c] = ' ' + c;
+        if (_faces[i] != NULL)
+            CFRelease(_faces[i]);
+        _faces[i] = CTFontCreateWithName((CFStringRef)[_fonts[i] fontName], size, NULL);
+        if (_faces[i] != NULL)
+            CTFontGetGlyphsForCharacters(_faces[i], printable, _ascii[i], 95);
     }
     _fontSize = size;
 
@@ -314,6 +324,10 @@ static VTermModifier modifiersForEvent(NSEvent *event)
     vterm_free(_vt);
     for (int i = 0; i < 4; i++)
         [_fonts[i] release];
+    for (int i = 0; i < 4; i++) {
+        if (_faces[i] != NULL)
+            CFRelease(_faces[i]);
+    }
     if (_covered != NULL)
         CFRelease(_covered);
     for (int i = 0; i < 4; i++) {
@@ -325,6 +339,7 @@ static VTermModifier modifiersForEvent(NSEvent *event)
     [_title release];
     [_osc release];
     [_held release];
+    free(_shown);
     [_titleString release];
     [super dealloc];
 }
@@ -508,8 +523,39 @@ static VTermModifier modifiersForEvent(NSEvent *event)
     }
 
     [self receiveBytes:buf length:n];
+
+    // a program printing line by line woke the app for each one: what follows within a moment is taken too
+    NSTimeInterval end = [NSDate timeIntervalSinceReferenceDate] + 0.008;
+    struct pollfd pfd = { _master, POLLIN, 0 };
+    while ([NSDate timeIntervalSinceReferenceDate] < end && poll(&pfd, 1, 1) > 0 && (pfd.revents & POLLIN)) {
+        n = read(_master, buf, sizeof(buf));
+        if (n <= 0)
+            break; // the source fires again and finds the end
+        [self receiveBytes:buf length:n];
+    }
+    [self showOutput];
+}
+
+// at once when nothing was shown lately, so that an echoed key is not kept waiting, else at the next refresh
+- (void)showOutput
+{
+    if (_outputPending)
+        return;
+
+    NSTimeInterval wait = _outputShown + 1.0 / 30 - [NSDate timeIntervalSinceReferenceDate];
+    if (wait > 0) {
+        _outputPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            _outputPending = NO;
+            _outputShown = 0;
+            [self showOutput];
+        });
+        return;
+    }
     vterm_screen_flush_damage(_screen);
+    [self refresh];
     [self updateScroller];
+    _outputShown = [NSDate timeIntervalSinceReferenceDate];
 }
 
 // libvterm loses a UTF-8 character split between two writes when ASCII comes before it: the halves go to
@@ -587,6 +633,7 @@ static VTermModifier modifiersForEvent(NSEvent *event)
             return;
         [self endSynchronizedOutput];
         vterm_screen_flush_damage(_screen);
+        [self refresh];
         [self updateScroller];
     });
 }
@@ -800,26 +847,96 @@ static VTermModifier modifiersForEvent(NSEvent *event)
     return NSMakeRect(x0, row * _cellHeight, x1 - x0, rows * _cellHeight);
 }
 
-// scrolled back, the screen's rows sit lower in the view or below its end, where nothing needs drawing
-- (void)invalidateRow:(int)row col:(int)col rows:(int)rows cols:(int)cols
-{
-    int first = row + _scrollOffset, last = MIN(first + rows, _rows);
-
-    if (first < last)
-        [self setNeedsDisplayInRect:[self rectForRow:first col:col rows:last - first cols:cols]];
-}
-
+// libvterm's damage only says that something may differ: -refresh looks at what did
 - (void)damageRect:(VTermRect)rect
 {
-    [self invalidateRow:rect.start_row col:rect.start_col rows:rect.end_row - rect.start_row
-                   cols:rect.end_col - rect.start_col + 1];
 }
 
 - (void)moveCursorTo:(VTermPos)pos from:(VTermPos)old visible:(BOOL)visible
 {
-    [self invalidateRow:old.row col:old.col rows:1 cols:2];
-    [self invalidateRow:pos.row col:pos.col rows:1 cols:2];
     _cursor = pos;
+}
+
+// everything a row's pixels come from, never zero
+- (uint64_t)hashRow:(int)row
+{
+    int line = [self topLine] + row;
+    uint64_t hash = 14695981039346656037ull;
+    VTermScreenCell cell;
+
+#define MIX(v) (hash = (hash ^ (uint64_t)(v)) * 1099511628211ull)
+    for (int c = 0; c < _cols; c++) {
+        [self getCell:&cell line:line col:c];
+        CellStyle style = [self styleForCell:&cell line:line col:c];
+        uint64_t look = 0;
+
+        memcpy(&look, &style, MIN(sizeof(look), sizeof(style)));
+        MIX(look);
+        MIX(style.underline << 8 | style.strike);
+        for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; i++)
+            MIX(cell.chars[i]);
+        MIX(cell.width);
+    }
+    if (_scrollOffset == 0 && _cursorVisible && row == _cursor.row)
+        MIX((uint64_t)(_cursor.col + 1) << 16 | _cursorShape << 8 | [[self window] isKeyWindow]);
+#undef MIX
+    return hash | 1;
+}
+
+// redraws the rows that no longer match what is on screen. Output and the wheel move most rows whole, so the
+// pixels are moved first and only the rest is drawn
+- (void)refresh
+{
+    if (_shown == NULL || _shownRows != _rows) {
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    uint64_t now[_rows];
+    for (int row = 0; row < _rows; row++)
+        now[row] = [self hashRow:row];
+
+    int shift = 0, best = 0;
+    for (int row = 0; row < _rows; row++)
+        best += now[row] == _shown[row];
+    // moving is worth it only when it saves more than a few rows
+    int threshold = best + 3;
+    for (int k = 1 - _rows; k < _rows; k++) {
+        int same = 0;
+
+        for (int row = MAX(0, -k); row < MIN(_rows, _rows - k); row++)
+            same += now[row] == _shown[row + k];
+        if (k != 0 && same > threshold) {
+            threshold = same;
+            shift = k;
+        }
+    }
+
+    if (shift != 0 && !_bellShowing && [self canDraw]) {
+        int moved = abs(shift);
+        CGFloat width = NSWidth([self bounds]) - _scrollerWidth;
+
+        [self scrollRect:NSMakeRect(0, shift > 0 ? moved * _cellHeight : 0, width, (_rows - moved) * _cellHeight)
+                      by:NSMakeSize(0, -shift * _cellHeight)];
+        if (shift > 0) {
+            memmove(_shown, _shown + shift, (_rows - shift) * sizeof(*_shown));
+            memset(_shown + _rows - shift, 0, shift * sizeof(*_shown));
+        } else {
+            memmove(_shown + moved, _shown, (_rows - moved) * sizeof(*_shown));
+            memset(_shown, 0, moved * sizeof(*_shown));
+        }
+    }
+
+    for (int row = 0; row < _rows;) {
+        if (now[row] == _shown[row]) {
+            row++;
+            continue;
+        }
+        int first = row;
+        while (row < _rows && now[row] != _shown[row])
+            row++;
+        [self setNeedsDisplayInRect:[self rectForRow:first col:0 rows:row - first cols:_cols]];
+    }
 }
 
 - (void)setTermProp:(VTermProp)prop value:(VTermValue *)value
@@ -827,12 +944,10 @@ static VTermModifier modifiersForEvent(NSEvent *event)
     switch (prop) {
     case VTERM_PROP_CURSORVISIBLE:
         _cursorVisible = value->boolean;
-        [self invalidateRow:_cursor.row col:_cursor.col rows:1 cols:2];
         break;
 
     case VTERM_PROP_CURSORSHAPE:
         _cursorShape = value->number;
-        [self invalidateRow:_cursor.row col:_cursor.col rows:1 cols:2];
         break;
 
     case VTERM_PROP_ALTSCREEN:
@@ -914,8 +1029,6 @@ static VTermModifier modifiersForEvent(NSEvent *event)
 
     // keep a scrolled-back view on the same lines while output arrives
     if (_scrollOffset > 0) {
-        // damage libvterm has yet to report is from before the move, and rows under a scroll region move too
-        [self invalidateRow:0 col:0 rows:_rows cols:_cols];
         _scrollOffset++;
         if (_scrollOffset > _sbCount)
             _scrollOffset = _sbCount;
@@ -1071,24 +1184,35 @@ static void appendCodepoint(unichar *buf, int *len, uint32_t c)
 {
     NSRect rect = [self rectForRow:row col:col rows:1 cols:cols];
 
-    [colorFromRGB(style->bg) set];
-    NSRectFill(rect);
-
-    BOOL blank = YES;
-    for (int i = 0; i < length && blank; i++)
-        blank = text[i] == ' ';
-
-    NSColor *fg = colorFromRGB(style->fg);
-    if (!blank) {
-        NSString *string = [[NSString alloc] initWithCharacters:text length:length];
-        NSDictionary *attrs = [NSDictionary dictionaryWithObjectsAndKeys:
-            _fonts[(style->bold ? 1 : 0) | (style->italic ? 2 : 0)], NSFontAttributeName,
-            fg, NSForegroundColorAttributeName, nil];
-
-        [string drawAtPoint:NSMakePoint(col * _cellWidth, row * _cellHeight - _textRaise) withAttributes:attrs];
-        [string release];
+    // drawRect has already filled the default background
+    if (style->bg[0] != defaultBg.rgb.red || style->bg[1] != defaultBg.rgb.green || style->bg[2] != defaultBg.rgb.blue) {
+        [colorFromRGB(style->bg) set];
+        NSRectFill(rect);
     }
 
+    int face = (style->bold ? 1 : 0) | (style->italic ? 2 : 0);
+    CGGlyph glyphs[length + 1];
+    CGPoint positions[length + 1];
+    int count = 0;
+    for (int i = 0; i < length; i++) {
+        if (text[i] <= ' ' || text[i] > '~')
+            continue;
+        glyphs[count] = _ascii[face][text[i] - ' '];
+        // the text matrix turns the glyphs the right way up in this flipped view, and negates y with them
+        positions[count] = CGPointMake((col + i) * _cellWidth, -(row * _cellHeight + _ascent));
+        count++;
+    }
+
+    NSColor *fg = colorFromRGB(style->fg);
+    if (count > 0 && _faces[face] != NULL) {
+        CGContextRef context = [[NSGraphicsContext currentContext] graphicsPort];
+        CGContextSetRGBFillColor(context, style->fg[0] / 255.0, style->fg[1] / 255.0, style->fg[2] / 255.0, 1.0);
+        CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
+        CTFontDrawGlyphs(_faces[face], glyphs, positions, count, context);
+    }
+
+    if (style->underline == 0 && !style->strike)
+        return;
     [fg set];
     CGFloat under = rect.origin.y + _ascent + 1;
     if (style->underline == VTERM_UNDERLINE_SINGLE || style->underline == VTERM_UNDERLINE_DOUBLE)
@@ -1393,6 +1517,11 @@ static BOOL drawsAlone(VTermScreenCell *cell)
 
 - (void)drawRect:(NSRect)dirty
 {
+    static int trace = -1;
+    if (trace < 0)
+        trace = getenv("PD_TERM_TRACE") != NULL;
+    NSTimeInterval began = trace ? [NSDate timeIntervalSinceReferenceDate] : 0;
+
     VTermColor bg = defaultBg;
     uint8_t rgb[3] = { bg.rgb.red, bg.rgb.green, bg.rgb.blue };
 
@@ -1402,8 +1531,18 @@ static BOOL drawsAlone(VTermScreenCell *cell)
 
     int first = MAX(0, (int)floor(NSMinY(dirty) / _cellHeight));
     int last = MIN(_rows - 1, (int)ceil(NSMaxY(dirty) / _cellHeight));
-    for (int row = first; row <= last; row++)
+    if (_shownRows != _rows) {
+        free(_shown);
+        _shown = calloc(_rows, sizeof(*_shown));
+        _shownRows = _shown != NULL ? _rows : 0;
+    }
+    for (int row = first; row <= last; row++) {
         [self drawRow:row];
+        // a row the rectangle only touches is not painted whole
+        if (row < _shownRows && NSMinY(dirty) <= row * _cellHeight && NSMaxY(dirty) >= (row + 1) * _cellHeight &&
+            NSMinX(dirty) <= 0 && NSMaxX(dirty) >= floor(_cols * _cellWidth))
+            _shown[row] = [self hashRow:row];
+    }
 
     [self drawCursor];
 
@@ -1411,6 +1550,9 @@ static BOOL drawsAlone(VTermScreenCell *cell)
         [[NSColor colorWithCalibratedWhite:1.0 alpha:0.2] set];
         NSRectFillUsingOperation(dirty, NSCompositeSourceOver);
     }
+    if (trace)
+        fprintf(stderr, "PD-TERM rows %d..%d of %d, %d cols, %.1f ms at %.3f\n", first, last, _rows, _cols,
+                ([NSDate timeIntervalSinceReferenceDate] - began) * 1000, began);
 }
 
 // geometry
@@ -1448,9 +1590,9 @@ static BOOL drawsAlone(VTermScreenCell *cell)
 
     if (offset == _scrollOffset)
         return;
+
     _scrollOffset = offset;
-    [self setNeedsDisplay:YES];
-    [self updateScroller];
+    [self showOutput];
 }
 
 // the knob is the screen's share of scrollback plus screen and sits where the view is; with nothing
@@ -1732,7 +1874,7 @@ static BOOL isWordCharacter(uint32_t c)
         [self selectUnitAt:_selAnchor clicks:[event clickCount] >= 3 ? 3 : 2];
         _selecting = NO;
     }
-    [self setNeedsDisplay:YES];
+    [self refresh];
 }
 
 - (void)mouseDragged:(NSEvent *)event
@@ -1744,9 +1886,12 @@ static BOOL isWordCharacter(uint32_t c)
     if (!_selecting)
         return;
 
-    _selEnd = [self lineAndColumnForEvent:event];
+    VTermPos end = [self lineAndColumnForEvent:event];
+    if (vterm_pos_cmp(_selEnd, end) == 0)
+        return;
+    _selEnd = end;
     _hasSelection = vterm_pos_cmp(_selAnchor, _selEnd) != 0;
-    [self setNeedsDisplay:YES];
+    [self refresh];
 }
 
 - (void)mouseUp:(NSEvent *)event

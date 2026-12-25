@@ -2597,9 +2597,33 @@ static const NSRect *focusDamage;
     return [_subviews objectEnumerator];
 }
 
+// draws what was invalidated. Parts that lie far apart are drawn one at a time: the rectangle around a scroll's new
+// line and the overlay scroller's column is the whole view, and drawRect: would lay out and draw all of it
+-(void)_displayInvalidRects {
+   NSRect whole=unionOfInvalidRects(self);
+   int    count=_invalidRectCount;
+
+   if(count>1 && count<=8){
+    NSRect  parts[8];
+    CGFloat sum=0;
+    int     i;
+
+    for(i=0;i<count;i++){
+     parts[i]=_invalidRects[i];
+     sum+=parts[i].size.width*parts[i].size.height;
+    }
+    if(sum<whole.size.width*whole.size.height/2){
+     for(i=0;i<count;i++)
+      [self displayRect:parts[i]];
+     return;
+    }
+   }
+   [self displayRect:whole];
+}
+
 -(void)_displayIfNeededWithoutViewWillDraw {
    if([self needsDisplay]){
-    [self displayRect:unionOfInvalidRects(self)];
+    [self _displayInvalidRects];
     clearNeedsDisplay(self);
    }
 
@@ -3014,9 +3038,25 @@ static void displayIntoContext(NSView *self,NSRect rect,NSGraphicsContext *conte
         NSRect bounds=[documentView bounds];
         NSRect visible=[documentView visibleRect];
         float  direction=[documentView isFlipped]?-1:1;
+        CGFloat dx=[event deltaX],dy=[event deltaY];
 
-        visible.origin.x+=[event deltaX]*[scrollView horizontalLineScroll]*3;
-        visible.origin.y+=[event deltaY]*direction*[scrollView verticalLineScroll]*3;
+        // notches that queued while the last one drew are taken in one move, or the view runs on after the wheel
+        // stops. For 8 ms at most, a turning wheel would hold the draw back
+        NSTimeInterval end=[NSDate timeIntervalSinceReferenceDate]+0.008;
+        NSEvent *next;
+        while([NSDate timeIntervalSinceReferenceDate]<end &&
+              (next=[NSApp nextEventMatchingMask:NSScrollWheelMask untilDate:[NSDate distantPast]
+                                          inMode:NSEventTrackingRunLoopMode dequeue:YES])!=nil){
+            if([next window]!=[self window] || !NSPointInRect([scrollView convertPoint:[next locationInWindow] fromView:nil],[scrollView bounds])){
+                [NSApp postEvent:next atStart:YES];
+                break;
+            }
+            dx+=[next deltaX];
+            dy+=[next deltaY];
+        }
+
+        visible.origin.x+=dx*[scrollView horizontalLineScroll]*3;
+        visible.origin.y+=dy*direction*[scrollView verticalLineScroll]*3;
 
         // Something equivalent to this should be in scrollRectToVisible:
         if(visible.origin.y<bounds.origin.y)

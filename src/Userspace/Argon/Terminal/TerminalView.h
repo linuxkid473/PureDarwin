@@ -73,6 +73,16 @@
     // an OSC colour query being collected
     NSMutableData *_osc;
 
+    // the four faces again for Core Graphics, with the glyphs of printable ASCII looked up once
+    CTFontRef _faces[4];
+    CGGlyph _ascii[4][95];
+    // what each row on screen was painted from, as a hash: a change is found by comparing, and rows that only
+    // moved are moved
+    uint64_t *_shown;
+    int _shownRows;
+    // output is looked at once a screen refresh at most, not after every piece read
+    NSTimeInterval _outputShown;
+    BOOL _outputPending;
     BOOL _bellShowing;
     NSMutableData *_title;
     NSString *_titleString;
