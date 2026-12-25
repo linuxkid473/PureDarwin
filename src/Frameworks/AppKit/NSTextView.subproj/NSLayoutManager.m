@@ -33,6 +33,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 #import "NSRulerMarker+NSTextExtensions.h"
 #import "NSBidiHelper.h"
+#import "NSTypesetter_concrete.h"
 
 typedef struct {
    NSRect  rect;
@@ -52,7 +53,24 @@ typedef struct {
 -(NSRange)_currentGlyphRangeForTextContainer:(NSTextContainer *)container;
 @end
 
+@interface NSLayoutManager () {
+@package
+    // the one edit since the layout was last complete, in the text as it is now
+    BOOL       _editPending;
+    NSRange    _editedGlyphs;
+    NSInteger  _editDelta;
+    // the text of the last layout is all left to right
+    BOOL       _leftToRight;
+    // the lines the last edit changed, when only they were laid out
+    BOOL       _changedLinesKnown;
+    CGFloat    _changedTop,_changedBottom;
+}
+-(void)_invalidateDisplayForCharacterRange:(NSRange)charRange linesOnly:(BOOL)linesOnly;
+@end
+
 @interface NSTextView (PDPartialDisplay)
+-(void)_setNeedsDisplayForLinesOfCharacterRange:(NSRange)range;
+-(void)_setNeedsDisplayFromLine:(CGFloat)top to:(CGFloat)bottom;
 -(void)_setNeedsDisplayForCharacterRange:(NSRange)range downward:(BOOL)downward;
 @end
 
@@ -190,6 +208,7 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
         NSRangeEntryInsert(_rangeToTemporaryAttributes,NSMakeRange(0,[_textStorage length]),[NSDictionary dictionary]);
 
         _layoutInvalid = YES;
+        _editPending = NO;
 }
 
 -(void)replaceTextStorage:(NSTextStorage *)textStorage {
@@ -492,6 +511,145 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
    return fragment->usedRect;
 }
 
+typedef struct {
+    NSRange         range;
+    NSGlyphFragment fragment;
+} NSLaidFragment;
+
+// the first glyph of the line a glyph is in
+static NSUInteger lineStart(NSLayoutManager *self,NSUInteger glyph){
+    NSRange          range,before;
+    NSGlyphFragment *fragment=fragmentAtGlyphIndex(self,glyph,&range),*previous;
+
+    if(fragment==NULL)
+        return NSNotFound;
+    while(range.location>0 && (previous=fragmentAtGlyphIndex(self,range.location-1,&before))!=NULL && previous->rect.origin.y==fragment->rect.origin.y)
+        range=before;
+    return range.location;
+}
+
+// Lays out only the lines an edit can have changed and moves the ones below them, so a keystroke costs the same in a
+// long text as in a short one. NO when that is not known to come out as laying out the whole text does.
+-(BOOL)_layoutPendingEdit {
+    NSUInteger length=[_textStorage length],oldLength=length-_editDelta,editEnd=NSMaxRange(_editedGlyphs);
+
+    if(length==0 || oldLength==0 || editEnd>length || !_leftToRight || [_textContainers count]!=1)
+        return NO;
+
+    NSTextContainer *container=[_textContainers objectAtIndex:0];
+
+    if(![container isMemberOfClass:[NSTextContainer class]] || ![_typesetter isMemberOfClass:[NSTypesetter_concrete class]])
+        return NO;
+
+    // a text that does not fit its container is cut off somewhere
+    CGFloat          limit=[container containerSize].height>0?[container containerSize].height:1e7;
+    NSRange          range;
+    NSGlyphFragment *last=fragmentAtGlyphIndex(self,oldLength-1,&range);
+
+    if(last==NULL || NSMaxRange(range)!=oldLength)
+        return NO;
+
+    CGFloat oldBottom=MAX(NSMaxY(last->rect),NSMaxY(_extraLineFragmentRect));
+
+    if(oldBottom>=limit)
+        return NO;
+
+    // A shorter word can fit on the line above, and the last line is laid out unlike the others, so begin a few lines up
+    NSUInteger start=lineStart(self,_editedGlyphs.location>0?MIN(_editedGlyphs.location,oldLength)-1:0);
+
+    for(int i=0;i<3 && start!=NSNotFound && start>0;i++)
+        start=lineStart(self,start-1);
+    if(start==NSNotFound)
+        return NO;
+
+    NSUInteger      count=0,capacity=64;
+    NSLaidFragment *old=malloc(capacity*sizeof(NSLaidFragment));
+
+    for(NSUInteger at=start;at<oldLength;at=NSMaxRange(range)){
+        NSGlyphFragment *fragment=fragmentAtGlyphIndex(self,at,&range);
+
+        if(fragment==NULL){
+            free(old);
+            return NO;
+        }
+        if(count==capacity)
+            old=realloc(old,(capacity*=2)*sizeof(NSLaidFragment));
+        old[count].range=range;
+        old[count++].fragment=*fragment;
+    }
+    NSRangeEntriesDivideAndConquer(_glyphFragments,NSMakeRange(start,oldLength-start));
+
+    __block NSUInteger tail=count;
+    NSInteger          delta=_editDelta;
+    CGFloat            nextY=0;
+    NSTypesetter_concrete *typesetter=(NSTypesetter_concrete *)_typesetter;
+    BOOL               joined=[typesetter _layoutGlyphsInLayoutManager:self startingAtLineStart:start y:old[0].fragment.rect.origin.y updates:_editedGlyphs until:^BOOL(NSUInteger glyph){
+        // from here the text is as it was, and so is its layout if a line began here before
+        if(glyph<=editEnd || glyph>=length)
+            return NO;
+
+        NSUInteger low=0,high=count,was=glyph-delta;
+
+        while(low<high){
+            NSUInteger middle=low+(high-low)/2;
+
+            if(old[middle].range.location<was)
+                low=middle+1;
+            else
+                high=middle;
+        }
+        if(low==count || old[low].range.location!=was || (low>0 && old[low-1].fragment.rect.origin.y==old[low].fragment.rect.origin.y))
+            return NO;
+        tail=low;
+        return YES;
+    } nextY:&nextY];
+    BOOL    good=![typesetter _hasBidiLevels];
+    CGFloat moved=0;
+
+    if(good && joined){
+        moved=nextY-old[tail].fragment.rect.origin.y;
+        for(NSUInteger i=tail;i<count;i++){
+            NSGlyphFragment *fragment=NSZoneMalloc(NULL,sizeof(NSGlyphFragment));
+
+            *fragment=old[i].fragment;
+            fragment->rect.origin.y+=moved;
+            fragment->usedRect.origin.y+=moved;
+            fragment->location.y+=moved;
+            NSRangeEntryInsert(_glyphFragments,NSMakeRange(old[i].range.location+delta,old[i].range.length),fragment);
+        }
+        if(!NSEqualRects(_extraLineFragmentRect,NSZeroRect)){
+            _extraLineFragmentRect.origin.y+=moved;
+            _extraLineFragmentUsedRect.origin.y+=moved;
+        }
+    }
+
+    CGFloat newBottom=0;
+
+    if(good){
+        last=fragmentAtGlyphIndex(self,length-1,&range);
+        good=last!=NULL && NSMaxRange(range)==length;
+        if(good)
+            newBottom=MAX(NSMaxY(last->rect),NSMaxY(_extraLineFragmentRect));
+        good=good && newBottom<limit;
+    }
+    if(good){
+        // lines that came out as they were need no drawing
+        NSUInteger i=0;
+
+        for(NSUInteger at=start;i<count && at<length;at=NSMaxRange(range),i++){
+            NSGlyphFragment *fragment=fragmentAtGlyphIndex(self,at,&range);
+
+            if(fragment==NULL || NSMaxRange(range)>=_editedGlyphs.location || !NSEqualRanges(range,old[i].range) || !NSEqualRects(fragment->rect,old[i].fragment.rect) || !NSEqualRects(fragment->usedRect,old[i].fragment.usedRect) || !NSEqualPoints(fragment->location,old[i].fragment.location))
+                break;
+        }
+        _changedTop=i<count?old[i].fragment.rect.origin.y:0;
+        _changedBottom=joined && moved==0?nextY:MAX(oldBottom,newBottom);
+        _changedLinesKnown=YES;
+    }
+    free(old);
+    return good;
+}
+
 -(NSRange)validateGlyphsAndLayoutForGlyphRange:(NSRange)glyphRange {
 
 #if DEBUG_LM_LAYOUT
@@ -507,8 +665,15 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
        NSLog(@"layout is invalid");
 #endif
 
-    NSResetRangeEntries(_glyphFragments);
-    [_typesetter layoutGlyphsInLayoutManager:self startingAtGlyphIndex:0 maxNumberOfLineFragments:0 nextGlyphIndex:NULL];
+    BOOL laidOut=_editPending && [self _layoutPendingEdit];
+
+    _editPending=NO;
+    if(!laidOut){
+        NSResetRangeEntries(_glyphFragments);
+        [_typesetter layoutGlyphsInLayoutManager:self startingAtGlyphIndex:0 maxNumberOfLineFragments:0 nextGlyphIndex:NULL];
+        _leftToRight=[_typesetter isKindOfClass:[NSTypesetter_concrete class]] && ![(NSTypesetter_concrete *)_typesetter _hasBidiLevels];
+        _changedLinesKnown=NO;
+    }
     _layoutInvalid=NO;
 
            if ([_delegate respondsToSelector:@selector(layoutManager:didCompleteLayoutForTextContainer:atEnd:)]) {
@@ -758,8 +923,9 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
     }
    }
 #endif
-    // We could probably just invalidate paragraphs from the ones covering the charRange to the end of the dc
    _layoutInvalid=YES;
+   // the whole layout, unless textStorage:edited: says next that this is one edit
+   _editPending=NO;
 }
 
 -(void)invalidateDisplayForGlyphRange:(NSRange)glyphRange {
@@ -774,6 +940,10 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
 }
 
 -(void)invalidateDisplayForCharacterRange:(NSRange)charRange {
+   [self _invalidateDisplayForCharacterRange:charRange linesOnly:NO];
+}
+
+-(void)_invalidateDisplayForCharacterRange:(NSRange)charRange linesOnly:(BOOL)linesOnly {
 
 #if DEBUG_LM_LAYOUT
     NSLog(@"invalidateDisplayForCharacterRange: %@", NSStringFromRange(charRange));
@@ -796,7 +966,12 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
         NSNumber *was=objc_getAssociatedObject(textView,&heightKey);
 
         objc_setAssociatedObject(textView,&heightKey,[NSNumber numberWithDouble:height],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [textView _setNeedsDisplayForCharacterRange:charRange downward:was==nil || [was doubleValue]!=height];
+        if(_changedLinesKnown)
+            [textView _setNeedsDisplayFromLine:_changedTop to:_changedBottom];
+        else if(linesOnly && was!=nil && [was doubleValue]==height)
+            [textView _setNeedsDisplayForLinesOfCharacterRange:charRange];
+        else
+            [textView _setNeedsDisplayForCharacterRange:charRange downward:was==nil || [was doubleValue]!=height];
     }
 
 #if DEBUG_invalidateDisplayForCharacterRange
@@ -804,6 +979,7 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
 #endif
 
    }
+   _changedLinesKnown=NO;
 //FIX
 }
 
@@ -850,7 +1026,14 @@ static inline NSGlyphFragment *fragmentAtGlyphIndex(NSLayoutManager *self,unsign
 
    [self invalidateGlyphsForCharacterRange:invalidateRange changeInLength:changeInLength actualCharacterRange:&actualRange];
 
+   BOOL wasLaidOut=!_layoutInvalid;
+
    [self invalidateLayoutForCharacterRange:actualRange isSoft:NO actualCharacterRange:&actualRange];
+   if(wasLaidOut){
+    _editPending=YES;
+    _editedGlyphs=invalidateRange;
+    _editDelta=changeInLength;
+   }
 
    [self invalidateDisplayForCharacterRange:actualRange];
 
@@ -1432,10 +1615,12 @@ static inline void _appendRectToCache(NSLayoutManager *self,NSRect rect){
      int reduction = location - effectiveRange.location;
      effectiveRange.location = location;
      effectiveRange.length -= reduction;
+     // nor past what is drawn: a plain text is one run, and the search below would go through all of it
+     effectiveRange=NSIntersectionRange(characterRange,effectiveRange);
 
     BOOL continueSearch = YES;
     // We've got to look carefully because we need to chop the effectiveRange so that the temporary attributes get added at the right places
-    for (int tempOffset = effectiveRange.location; continueSearch && tempOffset < NSMaxRange(effectiveRange); tempOffset++) {
+    for (int tempOffset = effectiveRange.location; continueSearch && tempOffset < NSMaxRange(effectiveRange); ) {
         NSRange          tempEffectiveRange = NSMakeRange(0, 0);
         NSDictionary    *tempAttrs = [self temporaryAttributesAtCharacterIndex: tempOffset effectiveRange: &tempEffectiveRange];
         if (NSEqualRanges(effectiveRange, tempEffectiveRange)) {
@@ -1458,7 +1643,8 @@ static inline void _appendRectToCache(NSLayoutManager *self,NSRect rect){
                 }
             }
         }
-
+        // on to the next run of them
+        tempOffset = tempEffectiveRange.length > 0 ? NSMaxRange(tempEffectiveRange) : tempOffset + 1;
     }
 
     NSRange          tempEffectiveRange = NSMakeRange(0, 0);
@@ -2194,7 +2380,7 @@ static inline void _appendRectToCache(NSLayoutManager *self,NSRect rect){
 
         NSRangeEntriesVerify(_rangeToTemporaryAttributes, [_textStorage length]);
 
-        [self invalidateDisplayForCharacterRange: charRange];
+        [self _invalidateDisplayForCharacterRange: charRange linesOnly: YES];
 }
 
 - (void)addTemporaryAttributes:(NSDictionary *)attrs forCharacterRange:(NSRange)charRange

@@ -81,15 +81,50 @@ static void makeRoom(NSRangeEntries *self, NSUInteger at) {
     self->count++;
 }
 
-void NSRangeEntryDelete(NSRangeEntries *self, NSUInteger index) {
-    for (NSUInteger i = 0; i < self->count; i++) {
-        if (NSLocationInRange(index, self->entries[i].range)) {
-            releaseValue(self, self->entries[i].value);
-            memmove(&self->entries[i], &self->entries[i + 1],
-                    (self->count - i - 1) * sizeof(NSRangeEntry));
-            self->count--;
-            return;
+static void removeEntry(NSRangeEntries *self, NSUInteger at) {
+    releaseValue(self, self->entries[at].value);
+    memmove(&self->entries[at], &self->entries[at + 1],
+            (self->count - at - 1) * sizeof(NSRangeEntry));
+    self->count--;
+}
+
+/* The first entry that ends after index, count when there is none. The entries are sorted and do not overlap. */
+static NSUInteger firstEndingAfter(NSRangeEntries *self, NSUInteger index) {
+    NSUInteger low = 0, high = self->count;
+
+    while (low < high) {
+        NSUInteger middle = low + (high - low) / 2;
+
+        if (NSMaxRange(self->entries[middle].range) > index) {
+            high = middle;
+        } else {
+            low = middle + 1;
         }
+    }
+    return low;
+}
+
+/* Joins entry at with the one before it when they touch and hold equal objects. Text typed a character at a time
+ * would otherwise be a run per character. Owned pointers are never shared, so never equal. */
+static void joinWithPrevious(NSRangeEntries *self, NSUInteger at) {
+    if (!self->ownsObjects || at == 0 || at >= self->count) {
+        return;
+    }
+
+    NSRangeEntry *before = &self->entries[at - 1], *entry = &self->entries[at];
+
+    if (NSMaxRange(before->range) == entry->range.location &&
+        (before->value == entry->value || [(id)before->value isEqual:(id)entry->value])) {
+        before->range.length += entry->range.length;
+        removeEntry(self, at);
+    }
+}
+
+void NSRangeEntryDelete(NSRangeEntries *self, NSUInteger index) {
+    NSUInteger at = firstEndingAfter(self, index);
+
+    if (at < self->count && NSLocationInRange(index, self->entries[at].range)) {
+        removeEntry(self, at);
     }
 }
 
@@ -113,24 +148,24 @@ void NSRangeEntryInsert(NSRangeEntries *self, NSRange range, void *value) {
     }
     NSRangeEntriesDivideAndConquer(self, range);
 
-    NSUInteger at = 0;
-    while (at < self->count && self->entries[at].range.location < range.location) {
-        at++;
-    }
+    NSUInteger at = firstEndingAfter(self, range.location);
+
     makeRoom(self, at);
     self->entries[at].range = range;
     self->entries[at].value = value;
     retainValue(self, value);
+    joinWithPrevious(self, at + 1);
+    joinWithPrevious(self, at);
 }
 
 void *NSRangeEntryAtIndex(NSRangeEntries *self, NSUInteger index, NSRange *effectiveRange) {
-    for (NSUInteger i = 0; i < self->count; i++) {
-        if (NSLocationInRange(index, self->entries[i].range)) {
-            if (effectiveRange != NULL) {
-                *effectiveRange = self->entries[i].range;
-            }
-            return self->entries[i].value;
+    NSUInteger at = firstEndingAfter(self, index);
+
+    if (at < self->count && NSLocationInRange(index, self->entries[at].range)) {
+        if (effectiveRange != NULL) {
+            *effectiveRange = self->entries[at].range;
         }
+        return self->entries[at].value;
     }
     if (effectiveRange != NULL) {
         *effectiveRange = NSMakeRange(NSNotFound, 0);
@@ -141,14 +176,10 @@ void *NSRangeEntryAtIndex(NSRangeEntries *self, NSUInteger index, NSRange *effec
 void NSRangeEntriesDivideAndConquer(NSRangeEntries *self, NSRange range) {
     NSUInteger end = NSMaxRange(range);
 
-    for (NSUInteger i = 0; i < self->count; ) {
+    for (NSUInteger i = firstEndingAfter(self, range.location);
+         i < self->count && self->entries[i].range.location < end; ) {
         NSRange existing = self->entries[i].range;
         NSUInteger existingEnd = NSMaxRange(existing);
-
-        if (existingEnd <= range.location || existing.location >= end) {
-            i++;
-            continue;
-        }
 
         BOOL keepHead = existing.location < range.location;
         BOOL keepTail = existingEnd > end;
@@ -171,10 +202,7 @@ void NSRangeEntriesDivideAndConquer(NSRangeEntries *self, NSRange range) {
             self->entries[i].range = NSMakeRange(end, existingEnd - end);
             i++;
         } else {
-            releaseValue(self, self->entries[i].value);
-            memmove(&self->entries[i], &self->entries[i + 1],
-                    (self->count - i - 1) * sizeof(NSRangeEntry));
-            self->count--;
+            removeEntry(self, i);
         }
     }
 }
@@ -189,6 +217,7 @@ void NSRangeEntriesExpandAndWipe(NSRangeEntries *self, NSRange range, NSInteger 
                 (NSUInteger)((NSInteger)self->entries[i].range.location + delta);
         }
     }
+    joinWithPrevious(self, firstEndingAfter(self, range.location));
 }
 
 /* Only meaningful on a DEBUG build; the callers leave it in as a tripwire. */

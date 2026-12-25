@@ -56,4 +56,15 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
     NSGlyph _wordWrapPreviousGlyph;
 }
 
+// lays out from the start of a line at y, until the block, asked at the start of each line after it, says to stop.
+// Returns NO at the end of the text, or YES and where the line it stopped at starts
+- (BOOL)_layoutGlyphsInLayoutManager:(NSLayoutManager *)layoutManager
+                  startingAtLineStart:(NSUInteger)glyphIndex
+                                    y:(CGFloat)y
+                              updates:(NSRange)bidiRange
+                                until:(BOOL (^)(NSUInteger glyphIndex))stop
+                                nextY:(CGFloat *)nextY;
+// NO when all of the text laid out last is left to right
+- (BOOL)_hasBidiLevels;
+
 @end

@@ -491,7 +491,7 @@ NSString * const NSOldSelectedCharacterRange=@"NSOldSelectedCharacterRange";
 
     if (![oldRanges isEqual:[self selectedRanges]]) {
         for(NSValue *value in [oldRanges arrayByAddingObjectsFromArray:[self selectedRanges]])
-            [self _setNeedsDisplayForCharacterRange:[value rangeValue] downward:NO];
+            [self _setNeedsDisplayForLinesOfCharacterRange:[value rangeValue]];
         [self _updateTypingAttributes];
     }
 
@@ -2868,6 +2868,41 @@ static char placeholderKey;
     if(downward)
         dirty.size.height=NSMaxY(bounds)-dirty.origin.y;
     [self setNeedsDisplayInRect:dirty];
+}
+
+-(void)_setNeedsDisplayFromLine:(CGFloat)top to:(CGFloat)bottom {
+    NSRect bounds=[self bounds];
+
+    [self setNeedsDisplayInRect:NSMakeRect(NSMinX(bounds),top+[self textContainerOrigin].y-2,NSWidth(bounds),bottom-top+4)];
+}
+
+// a selection or a spelling mark changes how the lines it is on look, not where they are
+-(void)_setNeedsDisplayForLinesOfCharacterRange:(NSRange)range {
+    NSLayoutManager *layoutManager=[self layoutManager];
+    NSUInteger       length=[_textStorage length];
+
+    if(length==0){
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    if(range.location>length)
+        range.location=length;
+    if(NSMaxRange(range)>length)
+        range.length=length-range.location;
+    [layoutManager ensureLayoutForTextContainer:[self textContainer]];
+
+    // an insertion point where a line wraps shows at the end of one or the start of the next
+    NSUInteger first=range.location>0?range.location-1:0,last=MIN(NSMaxRange(range),length-1);
+    NSRect     lines=NSUnionRect([layoutManager lineFragmentRectForGlyphAtIndex:first effectiveRange:NULL],
+                                 [layoutManager lineFragmentRectForGlyphAtIndex:last effectiveRange:NULL]);
+
+    if(NSMaxRange(range)==length)
+        lines=NSUnionRect(lines,[layoutManager extraLineFragmentRect]);
+    if(lines.size.height<=0){
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    [self _setNeedsDisplayFromLine:NSMinY(lines) to:NSMaxY(lines)];
 }
 
 -(void)drawRect:(NSRect)rect {

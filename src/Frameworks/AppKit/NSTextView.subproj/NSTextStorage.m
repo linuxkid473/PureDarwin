@@ -147,12 +147,12 @@ NSString * const NSTextStorageDidProcessEditingNotification=@"NSTextStorageDidPr
    else {
     _editedMask|=editedMask;
     _changeInLength+=delta;
-    range.length+=delta;
 
-    if(_editedRange.location==-1 && _editedRange.length==-1)
-     _editedRange=range;
-    else
-     _editedRange=NSUnionRange(_editedRange,range);
+    // both ranges are in the text as it was before this edit, so an edit ahead of an earlier one moves it along
+    if(_editedRange.location!=-1 || _editedRange.length!=-1)
+     range=NSUnionRange(_editedRange,range);
+    range.length+=delta;
+    _editedRange=range;
    }
 }
 

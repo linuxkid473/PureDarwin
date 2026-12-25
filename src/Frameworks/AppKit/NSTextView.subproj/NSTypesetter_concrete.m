@@ -65,6 +65,11 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,unsigned location) {
    unsigned length=MIN(self->_glyphCacheCapacity,NSMaxRange(self->_attributesGlyphRange)-location);
 
+   // all of them come in the font at location, so not past where the current attributes start: a line that wrapped back
+   // before that gave the glyphs after it the earlier font, where they may be missing
+   if(location<self->_attributesGlyphRange.location)
+    length=MIN(length,self->_attributesGlyphRange.location-location);
+
    self->_glyphCacheRange=NSMakeRange(location,length);
 
    [self->_string getCharacters:self->_characterCache range:self->_glyphCacheRange];
@@ -464,7 +469,8 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
                         if(!NSLocationInRange(_nextGlyphLocation,_glyphCacheRange))
                                 loadGlyphAndCharacterCacheForLocation(self,_nextGlyphLocation);
 
-                        int nextChar=_characterCache[glyphIndex-_glyphCacheRange.location];
+                        // not from the cache, which now starts at the next fragment and that can be past glyphIndex
+                        int nextChar=[_string characterAtIndex:glyphIndex];
             if ([[NSCharacterSet newlineCharacterSet] characterIsMember:nextChar]) {
 #if DEBUG_GETLINEFRAGMENTRECT
                 NSLog(@"and at the end of the line...");
@@ -799,6 +805,8 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
         }
     }
     _attributesGlyphRange=_attributesRange; // FIX
+    // glyphs cached for other attributes can be another font's
+    _glyphCacheRange=NSMakeRange(0,0);
    nextFont=NSFontAttributeInDictionary(_attributes);
    if(_font!=nextFont){
 #if DEBUG_FETCHATTRIBUTES
@@ -851,6 +859,15 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
 #define DEBUG_LAYOUTGLYPHSINLAYOUTMANAGER 0
 #endif
 
+    [self _layoutGlyphsInLayoutManager:layoutManager startingAtLineStart:0 y:0 updates:NSMakeRange(0,[[layoutManager textStorage] length]) until:nil nextY:NULL];
+}
+
+-(BOOL)_hasBidiLevels {
+    return _bidiLevels!=NULL;
+}
+
+-(BOOL)_layoutGlyphsInLayoutManager:(NSLayoutManager *)layoutManager startingAtLineStart:(NSUInteger)glyphIndex y:(CGFloat)y updates:(NSRange)bidiRange until:(BOOL (^)(NSUInteger glyphIndex))stop nextY:(CGFloat *)nextY {
+        BOOL stopped=NO;
 
         [layoutManager retain];
    [_layoutManager release];
@@ -858,12 +875,11 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
    _textContainers=[layoutManager textContainers];
    [self setAttributedString:[layoutManager textStorage]];
 
-    NSUInteger length = [_attributedString length];
     _currentBidiLevel = 0;
     _currentParagraphBidiLevel = 0;
-    [self _updateBidiLevelsForRange: NSMakeRange(0, length)];
+    [self _updateBidiLevelsForRange: bidiRange];
 
-   _nextGlyphLocation=0;
+   _nextGlyphLocation=glyphIndex;
    _numberOfGlyphs=[_string length];
    _glyphCacheRange=NSMakeRange(0,0);
    _previousGlyph=NSNullGlyph;
@@ -878,11 +894,11 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
    _attributes=nil;
    _font=nil;
 
-   _lineRange=NSMakeRange(0,0);
+   _lineRange=NSMakeRange(glyphIndex,0);
    [_glyphRangesInLine removeAllRanges];
    _previousGlyph=NSNullGlyph;
    _scanRect.origin.x=0;
-   _scanRect.origin.y=0;
+   _scanRect.origin.y=y;
    _scanRect.size.width=1e7; // That's what Cocoa is sending
    _scanRect.size.height=0;
    _maxAscender=0;
@@ -905,7 +921,16 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
 #endif
                    break;
            }
+           // a line has ended when nothing of the next is there yet
+           if(stop!=nil && _lineRange.length==0 && [_glyphRangesInLine count]==0 && stop(_nextGlyphLocation)){
+                   stopped=YES;
+                   *nextY=_scanRect.origin.y;
+                   break;
+           }
    }
+
+   if(stopped)
+    goto done;
 
    if(_font==nil){
     // an empty line takes the text view's typing font, so the caret matches the text to come
@@ -939,6 +964,7 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
         } else {
                 [_layoutManager setExtraLineFragmentRect:NSZeroRect     usedRect:NSZeroRect textContainer:_container];
         }
+done:
    _currentParagraphStyle=nil;
    _font=nil;
    _attributes=nil;
@@ -949,6 +975,7 @@ static void loadGlyphAndCharacterCacheForLocation(NSTypesetter_concrete *self,un
    _textContainers=nil;
    [_layoutManager release];
    _layoutManager=nil;
+   return stopped;
 }
 
 -(void)insertGlyphs:(const NSGlyph *)glyphs length:(NSUInteger)length forStartingGlyphAtIndex:(NSUInteger)glyphIndex characterIndex:(unsigned int)characterIndex

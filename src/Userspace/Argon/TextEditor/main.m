@@ -163,14 +163,30 @@ static NSFont *editorFont(void)
     BOOL status = NSMaxY(dirty) > NSHeight(b) - PD_STATUS_H;
     NSString *s = status ? [_text string] : @"";
     NSRange sel = [_text selectedRange];
-    NSString *before = [s substringToIndex:MIN(sel.location, [s length])];
-    NSArray *lines = [before componentsSeparatedByString:@"\n"];
-    NSUInteger words = 0;
+    NSUInteger length = [s length], words = 0, line = 1, column = 1;
     NSString *where = _path != nil ? [[_path stringByDeletingLastPathComponent] stringByAbbreviatingWithTildeInPath] : nil;
 
-    for (NSString *w in [s componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
-        if ([w length] > 0)
-            words++;
+    // counted in place: a list of a long text's words takes longer to make than the window does to draw
+    NSCharacterSet *blank = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    BOOL inWord = NO;
+    unichar part[512];
+
+    for (NSUInteger at = 0; at < length; at += 512) {
+        NSUInteger n = MIN(length - at, (NSUInteger)512);
+
+        [s getCharacters:part range:NSMakeRange(at, n)];
+        for (NSUInteger i = 0; i < n; i++) {
+            unichar c = part[i];
+            BOOL space = c < 0x80 ? c == ' ' || (c >= '\t' && c <= '\r') : [blank characterIsMember:c];
+
+            if (!space && !inWord)
+                words++;
+            inWord = !space;
+            if (at + i < sel.location) {
+                column = c == '\n' ? 1 : column + 1;
+                line += c == '\n';
+            }
+        }
     }
     [[NSBezierPath bezierPathWithRoundedRect:b xRadius:8 yRadius:8] addClip];
     PDDrawToolbar(self, NSMakeRect(0, 0, NSWidth(b), PD_TOOLBAR_H));
@@ -193,7 +209,7 @@ static NSFont *editorFont(void)
     if (status)
         PDDrawStatus(NSMakeRect(0, NSHeight(b) - PD_STATUS_H, NSWidth(b), PD_STATUS_H),
                  [NSString stringWithFormat:NSLocalizedString(@"Line %lu, Column %lu   Plain Text   UTF-8   LF", @""),
-                  (unsigned long)[lines count], (unsigned long)[[lines lastObject] length] + 1],
+                  (unsigned long)line, (unsigned long)column],
                  [NSString stringWithFormat:NSLocalizedString(@"%lu words, %lu characters", @""), (unsigned long)words, (unsigned long)[s length]]);
 }
 
