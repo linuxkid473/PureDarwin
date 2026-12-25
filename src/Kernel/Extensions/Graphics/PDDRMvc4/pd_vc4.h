@@ -18,9 +18,13 @@
 #define PD_VC4_MAXADDR		0x3fffffffull
 
 // all buffer memory together, the pool and the buffers allocated on their own
-#define PD_VC4_MEM_CAP		((size_t)192 << 20)
-// a user buffer this big is allocated on its own rather than out of the pool
-#define PD_VC4_OWN_BYTES	((size_t)1 << 20)
+#define PD_VC4_MEM_CAP		((size_t)256 << 20)
+// what is reserved for the pool at boot, in MB (pdvc4_mb= in the boot-args)
+#define PD_VC4_POOL_MB		160
+// the start of the pool, kept for the lists and tile memory of jobs and other small buffers
+#define PD_VC4_SMALL_PAGES	((32ul << 20) >> PAGE_SHIFT)
+// a user buffer this big goes behind that
+#define PD_VC4_BIG_BYTES	((size_t)64 << 10)
 
 // binner overflow memory, handed out a block at a time
 #define PD_VC4_OVERFLOW_BLOCK	(512 * 1024)

@@ -300,11 +300,19 @@ job_flush_bos(struct pd_vc4_dev *v, struct vc4_exec_info *exec, bool after)
 	for (u32 i = 0; i < exec->bo_count; i++) {
 		struct drm_gem_cma_object *obj = exec->bo[i];
 
-		// a buffer the CPU never mapped has nothing in the caches: render targets, most of the time
-		if (to_vc4_bo(&obj->base)->validated_shader != NULL || to_vc4_bo(&obj->base)->screen ||
-		    !to_vc4_bo(&obj->base)->cpu_mapped)
+		// a buffer the CPU has not mapped has nothing in the caches: render targets, most of the time
+		bo = to_vc4_bo(&obj->base);
+		if (atomic_read(&bo->cpu_maps) != 0)
+			bo->cpu_mapped = true;
+		if (bo->validated_shader != NULL || bo->screen || !bo->cpu_mapped)
 			continue;
 		v->flushed_bytes += obj->base.size * (job_writes(exec, i) || !after ? 1 : 0);
+		// the last mapping is gone, as Mesa's of a texture it has filled: this is done once more and then not again
+		if (!after && atomic_read(&bo->cpu_maps) == 0) {
+			pd_vc4_dcache_flush(obj->vaddr, obj->base.size);
+			bo->cpu_mapped = false;
+			continue;
+		}
 		if (job_writes(exec, i))
 			pd_vc4_dcache_flush(obj->vaddr, obj->base.size);
 		else if (!after)

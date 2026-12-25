@@ -13,18 +13,25 @@
 extern int (*pd_drm_mmap_pages)(struct linux_file *filp, off_t offset, size_t size, int prot,
     uint64_t *pages, unsigned int *wimg, void (**release)(void *), void **release_arg);
 
-// A small region taken while the driver attaches, for the buffers every job makes, so that those can be had however
-// fragmented memory has become. What does not fit is allocated on its own and given back when freed, up to
-// PD_VC4_MEM_CAP in all: 128 MB was full with a busy 1080p desktop (the compositor keeps a screenful of texture for
-// each of up to twelve pictures) and mesa does not survive a refusal.
-static const unsigned int pool_mb[] = { 32, 16 };
+// A region taken while the driver attaches, when memory is still in one piece: minutes later wired pages lie all over
+// it, and a 2 MB run could not be had with 330 MB free. What does not fit is allocated on its own and given back when
+// freed, up to PD_VC4_MEM_CAP in all. Mesa does not survive a refusal.
+static const unsigned int pool_mb[] = { 128, 96, 64, 32, 16 };
 
 int
 pd_vc4_pool_init(struct pd_vc4_dev *v)
 {
-	for (unsigned int i = 0; i < ARRAY_SIZE(pool_mb); i++) {
-		size_t size = (size_t)pool_mb[i] << 20;
+	int want = pdos_bootarg_int("pdvc4_mb", PD_VC4_POOL_MB);
+
+	if (want < 16 || want > 192)
+		want = PD_VC4_POOL_MB;
+	for (unsigned int i = 0; i <= ARRAY_SIZE(pool_mb); i++) {
+		unsigned int mb = i == 0 ? want : pool_mb[i - 1];
+		size_t size = (size_t)mb << 20;
 		uint64_t phys = 0;
+
+		if (i != 0 && mb >= want)
+			continue;
 
 		v->pool = pdos_malloc_contig_wc(size, PAGE_SIZE, PD_VC4_MAXADDR, &phys);
 		if (v->pool == NULL)
@@ -35,34 +42,60 @@ pd_vc4_pool_init(struct pd_vc4_dev *v)
 		v->pool_map = kcalloc(BITS_TO_LONGS(v->pool_pages), sizeof(long), GFP_KERNEL);
 		if (v->pool_map == NULL)
 			return -ENOMEM;
-		dev_info(&v->pdev->dev, "vc4: %u MB of buffer memory at bus 0x%08x\n", pool_mb[i], v->pool_bus);
+		dev_info(&v->pdev->dev, "vc4: %u MB of buffer memory at bus 0x%08x\n", mb, v->pool_bus);
 		return 0;
 	}
 	dev_err(&v->pdev->dev, "vc4: no contiguous memory for buffers\n");
 	return -ENOMEM;
 }
 
-// first fit, the caller holds bo_lock. Returns pool_pages when nothing fits
+// Room for `npages` between `first` and `last`: the first run they fit in, or for `best` the end of the smallest one,
+// which keeps the long runs for big windows. The caller holds bo_lock. Returns pool_pages when nothing fits
 static unsigned long
-pool_take(struct pd_vc4_dev *v, unsigned long npages)
+pool_take(struct pd_vc4_dev *v, unsigned long npages, unsigned long first, unsigned long last, bool best)
 {
-	unsigned long start = 0;
+	unsigned long found = v->pool_pages, least = ~0ul;
 
-	for (;;) {
-		unsigned long end, used;
+	if (last > v->pool_pages)
+		last = v->pool_pages;
+	for (unsigned long start = first; start < last; ) {
+		unsigned long end;
+
+		start = find_next_zero_bit(v->pool_map, last, start);
+		if (start >= last)
+			break;
+		end = find_next_bit(v->pool_map, last, start);
+		if (end - start >= npages && end - start < least) {
+			least = end - start;
+			found = best ? end - npages : start;
+			if (!best || least == npages)
+				break;
+		}
+		start = end;
+	}
+	if (found != v->pool_pages)
+		for (unsigned long i = found; i < found + npages; i++)
+			__set_bit(i, v->pool_map);
+	return found;
+}
+
+// the longest free run, for the log
+static unsigned long
+pool_longest(struct pd_vc4_dev *v)
+{
+	unsigned long longest = 0;
+
+	for (unsigned long start = 0; start < v->pool_pages; ) {
+		unsigned long end;
 
 		start = find_next_zero_bit(v->pool_map, v->pool_pages, start);
-		end = start + npages;
-		if (end > v->pool_pages)
-			return v->pool_pages;
-		used = find_next_bit(v->pool_map, end, start);
-		if (used >= end)
+		if (start >= v->pool_pages)
 			break;
-		start = used + 1;
+		end = find_next_bit(v->pool_map, v->pool_pages, start);
+		longest = max(longest, end - start);
+		start = end;
 	}
-	for (unsigned long i = start; i < start + npages; i++)
-		__set_bit(i, v->pool_map);
-	return start;
+	return longest;
 }
 
 // an allocation of its own for a buffer the pool does not hold, claimed against the cap first since it may take a
@@ -96,26 +129,36 @@ bo_memory_own(struct pd_vc4_dev *v, struct drm_vc4_bo *bo, size_t size)
 	return 0;
 }
 
-// memory for a buffer of `size` bytes (whole pages): a run of the pool, or an allocation of its own. Big buffers
-// that user space keeps (textures, windows) try for their own first, so that the pool is left for the lists and
-// tile memory every job makes and drops: allocating those each time cost the desktop a quarter of its drag speed
+// memory for a buffer of `size` bytes (whole pages): a run of the pool, or an allocation of its own. Big buffers that
+// user space keeps (textures, windows) stay out of the start of the pool as long as there is any other memory: that is
+// for what every job makes and drops, and allocating those each time cost the desktop a quarter of its drag speed
 static int
 bo_memory_get(struct pd_vc4_dev *v, struct drm_vc4_bo *bo, size_t size, bool kept)
 {
-	bool own_first = kept && size >= PD_VC4_OWN_BYTES;
+	const bool big = kept && size >= PD_VC4_BIG_BYTES;
+	const unsigned long npages = size >> PAGE_SHIFT;
 	unsigned long first;
 
-	if (own_first && bo_memory_own(v, bo, size) == 0)
-		return 0;
 	mutex_lock(&v->bo_lock);
-	first = pool_take(v, size >> PAGE_SHIFT);
+	if (big)
+		first = pool_take(v, npages, PD_VC4_SMALL_PAGES, v->pool_pages, true);
+	else
+		first = pool_take(v, npages, 0, v->pool_pages, false);
 	mutex_unlock(&v->bo_lock);
-	if (first != v->pool_pages) {
-		bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
-		bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
-		return 0;
+	if (first == v->pool_pages) {
+		if (bo_memory_own(v, bo, size) == 0)
+			return 0;
+		if (!big)
+			return -ENOMEM;
+		mutex_lock(&v->bo_lock);
+		first = pool_take(v, npages, 0, v->pool_pages, true);
+		mutex_unlock(&v->bo_lock);
+		if (first == v->pool_pages)
+			return -ENOMEM;
 	}
-	return own_first ? -ENOMEM : bo_memory_own(v, bo, size);
+	bo->base.vaddr = (char *)v->pool + (first << PAGE_SHIFT);
+	bo->base.paddr = v->pool_bus + (first << PAGE_SHIFT);
+	return 0;
 }
 
 static void
@@ -183,7 +226,10 @@ pd_vc4_bo_new(struct pd_vc4_dev *v, size_t size, bool mappable, bool zero)
 		return ERR_PTR(-ENOMEM);
 	if (bo_memory_get(v, bo, size, mappable) != 0) {
 		kfree(bo);
-		dev_warn_ratelimited(&v->pdev->dev, "vc4: buffer memory is full, no room for %zu bytes\n", size);
+		dev_warn_ratelimited(&v->pdev->dev, "vc4: no room for a buffer of %zu bytes: %lu of %lu KB of the pool "
+		    "used, %lu KB free in one piece, %zu KB beside it\n", size,
+		    (unsigned long)bitmap_weight(v->pool_map, v->pool_pages) << (PAGE_SHIFT - 10),
+		    v->pool_pages << (PAGE_SHIFT - 10), pool_longest(v) << (PAGE_SHIFT - 10), v->extra_bytes >> 10);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -238,6 +284,7 @@ drm_gem_cma_create(struct drm_device *dev, size_t size)
 static void
 mmap_release(void *arg)
 {
+	atomic_dec(&to_vc4_bo((struct drm_gem_object *)arg)->cpu_maps);
 	drm_gem_object_put(arg);
 }
 
@@ -273,6 +320,7 @@ pd_vc4_mmap_pages(struct linux_file *filp, off_t offset, size_t size, int prot,
 		pages[i] = (phys >> PAGE_SHIFT) + i;
 	// cached: mesa reads finished frames back through this, and every job cleans and invalidates what it touches
 	*wimg = PD_DRI_WIMG_DEFAULT;
+	atomic_inc(&to_vc4_bo(obj)->cpu_maps);
 	*release = mmap_release;
 	*release_arg = obj;
 	return 0;

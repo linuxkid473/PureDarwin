@@ -328,6 +328,18 @@ static int vc4_create_rcl_bo(struct drm_device *dev, struct vc4_exec_info *exec,
 	list_addtail(&to_vc4_bo(&setup->rcl->base)->unref_head,
 		     &exec->unref_list);
 
+	/* PureDarwin: before the mode config, which is where the V3D of a Pi 3B
+	 * takes them up. Behind it, as Mesa has them, the whole frame was cleared
+	 * to the colours of the job before.
+	 */
+	if (args->flags & VC4_SUBMIT_CL_USE_CLEAR_COLOR) {
+		rcl_u8(setup, VC4_PACKET_CLEAR_COLORS);
+		rcl_u32(setup, args->clear_color[0]);
+		rcl_u32(setup, args->clear_color[1]);
+		rcl_u32(setup, args->clear_z);
+		rcl_u8(setup, args->clear_s);
+	}
+
 	rcl_u8(setup, VC4_PACKET_TILE_RENDERING_MODE_CONFIG);
 	rcl_u32(setup,
 		(setup->color_write ? (setup->color_write->paddr +
@@ -343,12 +355,6 @@ static int vc4_create_rcl_bo(struct drm_device *dev, struct vc4_exec_info *exec,
 	 * writes) so that we trigger the tile buffer clear.
 	 */
 	if (args->flags & VC4_SUBMIT_CL_USE_CLEAR_COLOR) {
-		rcl_u8(setup, VC4_PACKET_CLEAR_COLORS);
-		rcl_u32(setup, args->clear_color[0]);
-		rcl_u32(setup, args->clear_color[1]);
-		rcl_u32(setup, args->clear_z);
-		rcl_u8(setup, args->clear_s);
-
 		vc4_tile_coordinates(setup, 0, 0);
 
 		rcl_u8(setup, VC4_PACKET_STORE_TILE_BUFFER_GENERAL);
