@@ -962,8 +962,8 @@ let
         bootArgs = "debug=0x218 -nogzalloc_mode keepsyms=1 serial=0 hid-legacy-shim=1 msgbuf=1048576 boot-uuid=${lib.toUpper rootUUID} gopconsole=1 vm_compression_limit=65536 use_contiguous_hint=0";
       };
       # Raspberry Pi 3B desktop: the Yoga recipe's userland. neuswc composites with gl on the VideoCore IV
-      # (vc4GlArm64Bundle, pdvc4=1) and reads the frames back into IOGOPFramebuffer; the apps' libGL is the
-      # msm Mesa bundle's llvmpipe. Root is an ext4 volume the kernel finds by boot-uuid.
+      # (vc4GlArm64Bundle, pdvc4=1) and reads the frames back into IOGOPFramebuffer; the apps'
+      # libGL is the same vc4 Mesa. Root is an ext4 volume the kernel finds by boot-uuid.
       piDesktopExtraPackages = imageExtraPackagesArm64Configd
         ++ lib.optional (sudoArm64Build != null) sudoArm64Build
         ++ imageExtraPackagesArm64Sc8280xp

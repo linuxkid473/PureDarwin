@@ -22,6 +22,9 @@ On `pd-arm-pi3b-perf` the VideoCore's display composites the 1080p desktop, wind
 about 350 MiB of memory is free, and scrolling, the login screen and drawing are faster; see the sections from
 [Desktop speed at 1080p](#desktop-speed-at-1080p-branch-pd-arm-pi3b-perf) on. Typing into a large text view is still slow.
 
+Apps draw OpenGL ES 2.0 and OpenGL 2.1 on the VideoCore IV, and SuperTux is in the image to show it; see
+[OpenGL in apps](#opengl-in-apps).
+
 ## Real hardware
 
 One Pi 3B, HDMI display, Logitech keyboard, a USB mouse, 64 GB card. Results are from the screen; no serial log was taken.
@@ -521,8 +524,8 @@ element is and draws nothing. A changed window has only its changed rows compose
 CPU) and sent. On by default when `/dev/pdvchiq` is there; the boot-arg `argon_layers=0` turns it off. What goes
 with it:
 
-* Windows are shared memory, not V3D buffers (`pd-user-session` sets `ARGON_WS_DMABUF=0`, and pdvideo follows it):
-  the compositor cannot read a V3D buffer back fast enough to send it.
+* AppKit's windows are shared memory, not V3D buffers (`pd-user-session` sets `ARGON_WS_DMABUF=0`, and pdvideo follows
+  it). A program that draws its window with OpenGL does hand over V3D buffers, see [OpenGL in apps](#opengl-in-apps).
 * `gpu_mem=128`. With 76 the firmware ran out of picture memory once a film played.
 * The VCHIQ driver serves several processes, and a command and its bulk transfer go in one ioctl.
 * WindowServer copies the changed rectangles of a window, not their bounding box, and NSTextView's caret redraws only
@@ -555,7 +558,7 @@ With the 1080p desktop up (Dock, menu bar, Finder, a Terminal) the board had abo
 | Change | What it gave back |
 |---|---|
 | Loader: the initrd the firmware parks at 128 MB stays usable RAM, so the kernel goes at 2 MB instead of 150 MB (`loader/xnu-loader-pi3.patch`) | 148 MB |
-| PDDRMvc4: 32 MB of pool instead of 192, the rest allocated on demand up to the same 192 MB | most of what the desktop does not use |
+| PDDRMvc4: 32 MB of pool instead of 192, the rest allocated on demand up to the same 192 MB (since then 160 MB again, for [OpenGL in apps](#opengl-in-apps)) | most of what the desktop does not use |
 | `gpu_mem=76` instead of 128 in `config.txt` (given back for the display layers below) | 52 MB |
 | Dock draws no desktop behind Finder's (a lock in `$XDG_RUNTIME_DIR` tells it) | two full screen windows and a picture |
 | WindowServer frees a still window's spare frames after 3 s | up to 16 MB per full screen window |
@@ -662,6 +665,51 @@ old surface. `-dealloc` now destroys it. On the board, magnification worked afte
 `sysctl hw.model` still says `QEMU Virtual ARM64` on the board. About This PureDarwin, Settings, `fastfetch` and System
 Information read the board's name from the firmware's device tree (`pd,board-model`, `pd,board-compatible`) instead,
 and name the GPU from its driver (`PDDRMvc4`). System Information's text report was checked, not its window for this.
+
+## OpenGL in apps
+
+Every app gets the vc4 Mesa from `/usr/lib` (`vc4GlArm64Bundle`): OpenGL ES 2.0 and OpenGL 2.1, which is all the
+VideoCore IV does. Without the render node (`pdvc4=1` missing, QEMU) the same Mesa has llvmpipe. Before this the apps'
+Mesa had no vc4 driver and only the compositor's did.
+
+Measured on the board at 1920x1080 on 2026-12-25, windows composited as display layers, checked with screenshots:
+
+| Program | What it draws through | Frames a second |
+|---|---|---|
+| `pdglwin 640 480` | Wayland and EGL, OpenGL ES 2.0 | 75 |
+| `pdglwin 800 600` | the same | 52 |
+| `pdglview 640 480` | `NSOpenGLView`, OpenGL 2.1 | 31 |
+| `pdglview 640 480 10 layer` | the same in a layer-backed view | 13 |
+| SuperTux, first level, 800x600 | SDL2, OpenGL ES 2.0 | about 17 to 27 |
+| SuperTux, first level, 1920x1000 | the same | 5 to 8 |
+
+`GL_RENDERER` is `VC4 V3D 2.1` in the first four. The two tests are in `src/Userspace/Tests/pdglwin`.
+
+What it took:
+
+* **Wrong clear colours.** The V3D takes the clear colours up at `TILE_RENDERING_MODE_CONFIG`, and the render list
+  sent them after it: each frame was cleared to the colour of the job before, whoever's that was (16 of 16 frames
+  wrong in a test that clears to a new colour each time, 0 of 16 after).
+* **Display layers read V3D buffers.** The compositor maps a client's buffer and composes the layer from it. Clients
+  are offered linear buffers only while layers are on (`dmabuf_gl.c`, neuwld's `gl.c`).
+* **Buffers the V3D can use have to be in one piece**, it has no MMU, and Mesa crashes when one is refused. After a
+  few minutes the kernel could not find 2 MB in one piece with 330 MB free. `PDDRMvc4` now takes 160 MB while it
+  attaches; `pdvc4_mb=` in the boot-args sets another size (16 to 192). SuperTux needs 80 MB, 92 at 1920x1000. That
+  memory is gone for everything else: the desktop has some 128 MB less free than under
+  [Memory](#memory-branch-pd-arm-pi3b-perf). Two copies of SuperTux at once do not fit.
+* **Cache maintenance on textures.** Every job cleaned every page of every texture it read, 7 ms of 17 MB in SuperTux.
+  Mesa now drops its mapping of a texture it has filled (`mesa-vc4-darwin.patch`) and the driver leaves alone what
+  nobody has mapped.
+
+SuperTux (`nix/pkgs/apps/supertux.nix`, `/Applications/SuperTux.app`, 332 MB) is built for OpenGL ES 2.0, with its
+OpenGL renderer and an 800x600 window as the defaults. "Fancy Effects", the ripples of water, are off: with them the
+level ran at 5 to 9 frames a second. Joysticks and add-on downloads are not built in.
+
+Where the time goes at 800x600: 12 ms of a frame is the V3D, the game takes 70% of a core and the compositor, which
+copies each frame and sends it to the firmware, about as much.
+
+Not tried: the game from a logged-in user's desktop (it was started with `open` and by hand in a root session), its
+sound, a real keyboard, long play, other games, and OpenGL while a film plays.
 
 ## Measuring and testing on the board
 

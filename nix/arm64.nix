@@ -854,14 +854,16 @@ EOF
     ldid = pkgs.ldid;
     nativeMesonTools = nativeMesonToolsDir;
   };
-  pi3MediaArm64Packages = (with pdArm64; [ ffmpeg sdl2 libva ]) ++ [ pdvideoArm64Build ];
-  # the raspberry pi 3b's gl on PDDRMvc4: the vc4 mesa beside the image's own, for the compositor to load
-  # first. neuswc.env picks it at boot; argon_gfx=cpu in the boot-args composites on the cpu instead
+  # with a game that draws through gl and the two gl window tests
+  pi3MediaArm64Packages = (with pdArm64; [ ffmpeg sdl2 libva openal supertux pdglwin ]) ++ [ pdvideoArm64Build ];
+  # the raspberry pi 3b's gl on PDDRMvc4: the vc4 mesa, for the compositor and every app. It goes over the msm one of
+  # a690GlArm64Bundle, so it comes after that in the image, and it draws with llvmpipe where there is no
+  # /dev/dri/renderD128. argon_gfx=cpu in the boot-args composites on the cpu instead
   pdgltriVc4Arm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVc4Arm64Build; };
   vc4GlArm64Bundle = pkgs.runCommand "puredarwin-vc4-gl-arm64" { } ''
-    mkdir -p $out/usr/lib/pd-vc4-mesa $out/usr/sbin $out/usr/bin $out/etc
+    mkdir -p $out/usr/lib $out/usr/sbin $out/usr/bin $out/etc
     cp -P ${mesaVc4Arm64Build}/usr/lib/libEGL*.dylib ${mesaVc4Arm64Build}/usr/lib/libGL*.dylib \
-      ${mesaVc4Arm64Build}/usr/lib/libgallium*.dylib $out/usr/lib/pd-vc4-mesa/
+      ${mesaVc4Arm64Build}/usr/lib/libgallium*.dylib $out/usr/lib/
     cp ${pdgltriVc4Arm64Build}/usr/sbin/pdgltri $out/usr/sbin/pdgltri-vc4
     cat > $out/etc/neuswc.env <<'EOF'
     args=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n')
@@ -872,7 +874,7 @@ EOF
     if [ -e /dev/dri/renderD128 ] && [ "$gfx" != cpu ]; then
     	# no blur behind translucent windows unless the boot-args say argon_blur=1: it costs vc4 several jobs a frame
     	blur=$(echo "$args" | grep -qx argon_blur=1 || echo ARGON_GFX_BLUR=0)
-    	NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $blur $stats"
+    	NEUSWC_ENV="ARGON_GFX=gl ARGON_GPU=/dev/dri/renderD128 $direct $blur $stats"
     	# the VideoCore's display composites the windows, each a layer of its own, unless the boot-args say argon_layers=0
     	if [ -e /dev/pdvchiq ] && ! echo "$args" | grep -qx argon_layers=0; then
     		NEUSWC_ENV="$NEUSWC_ENV ARGON_LAYERS=1"
@@ -900,7 +902,7 @@ EOF
     shift
     case $mode in
     cpu) LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats -vcodec h264_pdvc "$@" "$f";;
-    software) DYLD_LIBRARY_PATH=/usr/lib/pd-vc4-mesa SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats "$@" "$f";;
+    software) SDL_VIDEODRIVER=wayland exec ffplay -an -autoexit -framedrop -stats "$@" "$f";;
     full) exec ffmpeg -hide_banner -v error -stats -c:v h264_pdvc -overlay 1 -i "$f" -an "$@" -f null -;;
     esac
     exec pdvideo "$@" "$f"
